@@ -7,9 +7,13 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"git.subcult.tv/PatrickFanella/llama-line/internal/config"
 	"git.subcult.tv/PatrickFanella/llama-line/internal/logger"
+	"git.subcult.tv/PatrickFanella/llama-line/internal/proxy"
+	"git.subcult.tv/PatrickFanella/llama-line/internal/queue"
+	"git.subcult.tv/PatrickFanella/llama-line/internal/server"
 )
 
 func main() {
@@ -38,6 +42,19 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	<-ctx.Done()
+	q := queue.New(cfg.MaxQueueDepth)
+	fwd := proxy.New(cfg.OllamaURL, cfg.OllamaRetryMaxSecs, log)
+	requestTimeout := time.Duration(cfg.RequestTimeoutSecs) * time.Second
+	queueWaitTimeout := time.Duration(cfg.QueueWaitTimeoutSecs) * time.Second
+	dispatcher := queue.NewDispatcher(q, fwd.Forward, requestTimeout, queueWaitTimeout)
+
+	go dispatcher.Run(ctx)
+
+	srv := server.New(cfg, q, fwd, log)
+	if err := srv.ListenAndServe(ctx); err != nil {
+		log.Error("server error", "err", err)
+		os.Exit(1)
+	}
+
 	log.Info("llama-line shutting down")
 }
