@@ -75,7 +75,7 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			defer result.Resp.Body.Close()
-			proxy.PipeResponse(w, result.Resp)
+			proxy.PipeResponse(w, result.Resp, true) // SSE headers already committed
 			return
 		}
 	}
@@ -96,5 +96,5 @@ func (s *Server) HandlePassThrough(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer result.Resp.Body.Close()
-	proxy.PipeResponse(w, result.Resp)
+	proxy.PipeResponse(w, result.Resp, false) // no prior headers
 }

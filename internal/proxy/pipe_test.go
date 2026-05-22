@@ -17,7 +17,7 @@ func TestPipeResponse_HeadersCopied(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader("")),
 	}
 	w := httptest.NewRecorder()
-	if err := proxy.PipeResponse(w, resp); err != nil {
+	if err := proxy.PipeResponse(w, resp, false); err != nil {
 		t.Fatal(err)
 	}
 	if w.Header().Get("X-Custom") != "value" {
@@ -32,7 +32,7 @@ func TestPipeResponse_BrokerHeaderPresent(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader("")),
 	}
 	w := httptest.NewRecorder()
-	proxy.PipeResponse(w, resp)
+	proxy.PipeResponse(w, resp, false)
 	if w.Header().Get("X-Ollama-Broker") != "true" {
 		t.Error("X-Ollama-Broker header missing")
 	}
@@ -45,7 +45,7 @@ func TestPipeResponse_StatusCodePreserved(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader("")),
 	}
 	w := httptest.NewRecorder()
-	proxy.PipeResponse(w, resp)
+	proxy.PipeResponse(w, resp, false)
 	if w.Code != http.StatusCreated {
 		t.Errorf("status = %d, want 201", w.Code)
 	}
@@ -59,7 +59,7 @@ func TestPipeResponse_BodyStreamed(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}
 	w := httptest.NewRecorder()
-	proxy.PipeResponse(w, resp)
+	proxy.PipeResponse(w, resp, false)
 	if w.Body.String() != body {
 		t.Errorf("body = %q, want %q", w.Body.String(), body)
 	}
