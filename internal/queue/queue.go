@@ -37,6 +37,7 @@ type Request struct {
 	Cancel     context.CancelFunc
 	ResponseCh chan Result
 	StatusCh   chan StatusUpdate
+	HTTPReq    *http.Request
 }
 
 // QueueSnapshot is a point-in-time view of queue state.
