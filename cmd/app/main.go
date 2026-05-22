@@ -3,7 +3,7 @@ package main
 import (
 	"fmt"
 
-	"git.subcult.tv/subculture-collective/project-template-go/internal/app"
+	"git.subcult.tv/PatrickFanella/llama-line/internal/app"
 )
 
 func main() {
