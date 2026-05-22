@@ -1,4 +1,4 @@
-# ollama-broker — Domain Glossary
+# llama-line — Domain Glossary
 
 ## Broker
 A Go service that runs on the same machine as ollama. Clients connect to the Broker instead of ollama directly. The Broker serialises requests into a strict serial queue, streams queue-position status to waiting clients via SSE, then pipes the ollama response back when the request is dequeued.
@@ -53,3 +53,24 @@ A configurable duration. If the in-flight request has not completed within this 
 
 ## Queue Wait Timeout
 A configurable duration. If a request has been waiting in the Queue longer than this time, the Broker drops it and returns a timeout error to the Client.
+
+## Dispatcher
+The internal goroutine loop that dequeues requests one at a time, enforces queue wait timeout and per-request timeout, calls the Forwarder, and sends the Result back to the waiting handler via ResponseCh.
+
+## Forwarder
+The component that clones the incoming HTTP request, strips the Authorization header, sets the upstream ollama URL, executes the request, and retries with exponential backoff on connection failure.
+
+## SSE (Server-Sent Events)
+The protocol used to stream status updates to waiting clients. Events are sent as `data: <json>\n\n` on the same HTTP connection the client used to make the inference request.
+
+## ResponseCh
+A Go channel on each queued Request. The Dispatcher sends the Result (ollama response or error) to this channel when the request completes.
+
+## StatusCh
+A Go channel on each queued Request. The Dispatcher and Queue broadcast StatusUpdate events to this channel while the request is waiting.
+
+## X-Ollama-Broker
+HTTP response header set to `true` on all responses from llama-line, allowing clients to detect they are talking to the broker rather than ollama directly.
+
+## Connected Clients
+The count of clients currently in the SSE wait loop (i.e. queued or in-flight). Reported by `GET /broker/status`.

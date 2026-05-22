@@ -22,7 +22,7 @@ build: ## Build binary to bin/llama-line
 	go build -o bin/llama-line ./cmd/app
 
 install: ## Install binary to /usr/local/bin
-	cp bin/llama-line /usr/local/bin/llama-line
+	sudo cp bin/llama-line /usr/local/bin/llama-line
 
 run: ## Run with example config
 	go run ./cmd/app --config config.example.yaml
