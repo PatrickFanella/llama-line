@@ -1,0 +1,17 @@
+[Unit]
+Description=llama-line ollama broker
+After=network.target ollama.service
+Wants=ollama.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/llama-line --config /etc/llama-line/config.yaml
+Restart=on-failure
+RestartSec=5
+EnvironmentFile=-/etc/llama-line/env
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=llama-line
+
+[Install]
+WantedBy=multi-user.target
