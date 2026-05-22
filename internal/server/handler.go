@@ -71,7 +71,8 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 
 		case result := <-req.ResponseCh:
 			if result.Err != nil {
-				writeError(w, http.StatusGatewayTimeout, result.Err.Error(), 0, 0)
+				// Headers already committed via SSE — write error as a final SSE event.
+				WriteStatusEvent(w, queue.StatusUpdate{Status: result.Err.Error()})
 				return
 			}
 			defer result.Resp.Body.Close()
