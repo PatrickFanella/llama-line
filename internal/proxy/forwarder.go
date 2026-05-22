@@ -1,9 +1,11 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -43,11 +45,24 @@ func (f *Forwarder) Forward(ctx context.Context, r *queue.Request) queue.Result 
 		return queue.Result{Err: fmt.Errorf("proxy: build URL: %w", err)}
 	}
 
+	// Buffer the body so it can be replayed on retry.
+	var bodyBytes []byte
+	if r.HTTPReq.Body != nil {
+		bodyBytes, err = io.ReadAll(r.HTTPReq.Body)
+		if err != nil {
+			return queue.Result{Err: fmt.Errorf("proxy: read body: %w", err)}
+		}
+	}
+
 	backoff := time.Second
 	maxBackoff := time.Duration(f.maxRetrySecs) * time.Second
 
 	for {
-		req, err := http.NewRequestWithContext(ctx, r.HTTPReq.Method, target, r.HTTPReq.Body)
+		var bodyReader io.Reader
+		if bodyBytes != nil {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, r.HTTPReq.Method, target, bodyReader)
 		if err != nil {
 			return queue.Result{Err: fmt.Errorf("proxy: clone request: %w", err)}
 		}
