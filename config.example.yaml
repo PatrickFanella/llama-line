@@ -1,0 +1,30 @@
+# Address and port the broker listens on
+listen_addr: "0.0.0.0:11434"
+
+# URL of the upstream ollama instance
+ollama_url: "http://127.0.0.1:11435"
+
+# Maximum number of requests allowed in the queue (default: 20)
+max_queue_depth: 20
+
+# Seconds before an in-flight ollama request is cancelled (default: 300)
+request_timeout_secs: 300
+
+# Seconds a request can wait in the queue before being dropped (default: 600)
+queue_wait_timeout_secs: 600
+
+# Seconds between SSE heartbeat events sent to waiting clients (default: 5)
+heartbeat_interval_secs: 5
+
+# Maximum seconds for ollama retry backoff when ollama is unavailable (default: 60)
+ollama_retry_max_secs: 60
+
+# Log level: debug | info | warn | error (default: info)
+log_level: info
+
+# API keys — each client must present one of these as Bearer token
+keys:
+  - name: my-app
+    key: changeme-replace-with-a-secure-random-string
+  - name: another-app
+    key: changeme-another-secure-random-string
