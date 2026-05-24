@@ -15,12 +15,24 @@ import (
 	"git.subcult.tv/PatrickFanella/llama-line/internal/queue"
 )
 
+// OllamaUnavailableRecorder is an optional hook called on each ollama retry.
+type OllamaUnavailableRecorder interface {
+	RecordOllamaUnavailable()
+}
+
+// OllamaUnavailableAlerter is an optional hook for sending alerts on ollama unavailability.
+type OllamaUnavailableAlerter interface {
+	AlertOllamaUnavailable()
+}
+
 // Forwarder proxies requests to the upstream ollama instance.
 type Forwarder struct {
 	OllamaURL    string
 	maxRetrySecs int
 	client       *http.Client
 	log          *slog.Logger
+	met          OllamaUnavailableRecorder // nil if metrics disabled
+	alerter      OllamaUnavailableAlerter  // nil if alerting disabled
 }
 
 // New creates a Forwarder targeting ollamaURL.
@@ -36,6 +48,16 @@ func New(ollamaURL string, maxRetrySecs int, log *slog.Logger) *Forwarder {
 		},
 		log: log,
 	}
+}
+
+// SetMetrics attaches an OllamaUnavailableRecorder to the forwarder.
+func (f *Forwarder) SetMetrics(m OllamaUnavailableRecorder) {
+	f.met = m
+}
+
+// SetAlerter attaches an OllamaUnavailableAlerter to the forwarder.
+func (f *Forwarder) SetAlerter(a OllamaUnavailableAlerter) {
+	f.alerter = a
 }
 
 // Forward implements queue.ForwardFn.
@@ -89,6 +111,12 @@ func (f *Forwarder) Forward(ctx context.Context, r *queue.Request) queue.Result 
 		select {
 		case r.StatusCh <- queue.StatusUpdate{Status: "ollama_unavailable", Position: 1}:
 		default:
+		}
+		if f.met != nil {
+			f.met.RecordOllamaUnavailable()
+		}
+		if f.alerter != nil {
+			f.alerter.AlertOllamaUnavailable()
 		}
 
 		select {

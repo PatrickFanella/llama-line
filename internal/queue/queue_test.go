@@ -9,17 +9,83 @@ import (
 	"git.subcult.tv/PatrickFanella/llama-line/internal/queue"
 )
 
-func makeRequest(id, client string) *queue.Request {
+func makeRequestWithPriority(id, client string, priority int) *queue.Request {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &queue.Request{
 		ID:         id,
 		ClientName: client,
+		Priority:   priority,
 		EnqueuedAt: time.Now(),
 		Ctx:        ctx,
 		Cancel:     cancel,
 		ResponseCh: make(chan queue.Result, 1),
 		StatusCh:   make(chan queue.StatusUpdate, 8),
 	}
+}
+
+func TestPriorityQueue_HighPriorityDequeuesFirst(t *testing.T) {
+	q := queue.New(5)
+	// Enqueue low-priority first, then high-priority.
+	low := makeRequestWithPriority("low", "client-low", 0)
+	high := makeRequestWithPriority("high", "client-high", 10)
+	q.Enqueue(low)
+	q.Enqueue(high)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	first := q.Dequeue(ctx)
+	if first.ID != "high" {
+		t.Errorf("first dequeued = %q, want high", first.ID)
+	}
+	q.Complete()
+
+	second := q.Dequeue(ctx)
+	if second.ID != "low" {
+		t.Errorf("second dequeued = %q, want low", second.ID)
+	}
+	q.Complete()
+}
+
+func TestPriorityQueue_EqualPriorityFIFO(t *testing.T) {
+	q := queue.New(5)
+	r1 := makeRequestWithPriority("1", "a", 5)
+	time.Sleep(time.Millisecond) // ensure distinct EnqueuedAt
+	r2 := makeRequestWithPriority("2", "b", 5)
+	q.Enqueue(r1)
+	q.Enqueue(r2)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	first := q.Dequeue(ctx)
+	if first.ID != "1" {
+		t.Errorf("first = %q, want 1 (FIFO)", first.ID)
+	}
+	q.Complete()
+}
+
+func TestPriorityQueue_PositionsReflectPriorityOrder(t *testing.T) {
+	q := queue.New(5)
+	q.Enqueue(makeRequestWithPriority("low", "a", 0))
+	q.Enqueue(makeRequestWithPriority("high", "b", 10))
+	q.Enqueue(makeRequestWithPriority("mid", "c", 5))
+
+	pos := q.Positions()
+	if pos["high"] != 1 {
+		t.Errorf("high priority position = %d, want 1", pos["high"])
+	}
+	if pos["mid"] != 2 {
+		t.Errorf("mid priority position = %d, want 2", pos["mid"])
+	}
+	if pos["low"] != 3 {
+		t.Errorf("low priority position = %d, want 3", pos["low"])
+	}
+}
+
+// makeRequest creates a Request with default priority 0.
+func makeRequest(id, client string) *queue.Request {
+	return makeRequestWithPriority(id, client, 0)
 }
 
 // --- Queue tests ---

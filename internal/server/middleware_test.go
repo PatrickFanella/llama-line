@@ -15,7 +15,7 @@ func TestAuthMiddleware_MissingHeader(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	h := server.AuthMiddleware(keys, next)
+	h := server.AuthMiddlewareFromKeys(keys, next)
 
 	r := httptest.NewRequest("GET", "/", nil)
 	w := httptest.NewRecorder()
@@ -31,7 +31,7 @@ func TestAuthMiddleware_InvalidKey(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	h := server.AuthMiddleware(keys, next)
+	h := server.AuthMiddlewareFromKeys(keys, next)
 
 	r := httptest.NewRequest("GET", "/", nil)
 	r.Header.Set("Authorization", "Bearer wrongkey")
@@ -50,7 +50,7 @@ func TestAuthMiddleware_ValidKey_AttachesClientName(t *testing.T) {
 		gotName, _ = r.Context().Value(server.ClientNameKey).(string)
 		w.WriteHeader(http.StatusOK)
 	})
-	h := server.AuthMiddleware(keys, next)
+	h := server.AuthMiddlewareFromKeys(keys, next)
 
 	r := httptest.NewRequest("GET", "/", nil)
 	r.Header.Set("Authorization", "Bearer secret")
@@ -68,7 +68,7 @@ func TestAuthMiddleware_ValidKey_AttachesClientName(t *testing.T) {
 func TestAuthMiddleware_BrokerHeaderOn401(t *testing.T) {
 	keys := []config.APIKey{}
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
-	h := server.AuthMiddleware(keys, next)
+	h := server.AuthMiddlewareFromKeys(keys, next)
 
 	r := httptest.NewRequest("GET", "/", nil)
 	w := httptest.NewRecorder()

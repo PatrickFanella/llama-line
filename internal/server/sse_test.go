@@ -11,7 +11,7 @@ import (
 
 func TestWriteStatusEvent_Format(t *testing.T) {
 	w := httptest.NewRecorder()
-	update := queue.StatusUpdate{Position: 2, WaitSeconds: 10, Status: "queued"}
+	update := queue.StatusUpdate{RequestID: "abc123", Position: 2, WaitSeconds: 10, Status: "queued"}
 	if err := server.WriteStatusEvent(w, update); err != nil {
 		t.Fatal(err)
 	}
@@ -24,6 +24,9 @@ func TestWriteStatusEvent_Format(t *testing.T) {
 	}
 	if !strings.Contains(body, `"position":2`) {
 		t.Errorf("body missing position: %q", body)
+	}
+	if !strings.Contains(body, `"request_id":"abc123"`) {
+		t.Errorf("body missing request_id: %q", body)
 	}
 }
 
