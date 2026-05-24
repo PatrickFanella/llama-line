@@ -47,7 +47,17 @@ func (d *Dispatcher) Run(ctx context.Context) {
 		// Execute with per-request timeout, also respecting client disconnect.
 		childCtx, cancel := context.WithTimeout(r.Ctx, d.requestTimeout)
 		result := d.forward(childCtx, r)
-		cancel()
+		// IMPORTANT: do NOT cancel here on success. The response body returned by
+		// forward() is still being streamed from ollama; cancelling childCtx now
+		// would kill the in-flight body reads (Scanner / Read returning
+		// context.Canceled after the first chunk). The handler is responsible for
+		// calling result.Cancel after PipeResponse drains the body. On error there
+		// is no body to stream, so cancel immediately to release the timer.
+		if result.Err != nil {
+			cancel()
+		} else {
+			result.Cancel = cancel
+		}
 
 		r.ResponseCh <- result
 		d.queue.Complete()

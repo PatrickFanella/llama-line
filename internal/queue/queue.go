@@ -26,6 +26,10 @@ type StatusUpdate struct {
 type Result struct {
 	Resp *http.Response
 	Err  error
+	// Cancel releases resources held by the per-request timeout context.
+	// The consumer of Resp.Body (the handler) MUST call Cancel after fully
+	// reading the body; calling it sooner cancels the body stream mid-flight.
+	Cancel context.CancelFunc
 }
 
 // Request represents a single queued inference request.

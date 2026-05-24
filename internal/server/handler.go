@@ -75,6 +75,9 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 				WriteStatusEvent(w, queue.StatusUpdate{Status: result.Err.Error()})
 				return
 			}
+			if result.Cancel != nil {
+				defer result.Cancel()
+			}
 			defer result.Resp.Body.Close()
 			proxy.PipeResponse(w, result.Resp, true) // SSE headers already committed
 			return
