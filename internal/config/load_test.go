@@ -17,6 +17,9 @@ queue_wait_timeout_secs: 240
 heartbeat_interval_secs: 3
 ollama_retry_max_secs: 30
 log_level: debug
+phoenix:
+  enabled: false
+  otlp_endpoint: "http://localhost:6006/v1/traces"
 keys:
   - name: test-app
     key: secret123
@@ -67,6 +70,12 @@ func TestLoad_PopulatesAllFields(t *testing.T) {
 	}
 	if len(cfg.Keys) != 1 || cfg.Keys[0].Name != "test-app" || cfg.Keys[0].Key != "secret123" {
 		t.Errorf("Keys = %+v", cfg.Keys)
+	}
+	if cfg.Phoenix.Enabled {
+		t.Errorf("Phoenix.Enabled = %v", cfg.Phoenix.Enabled)
+	}
+	if cfg.Phoenix.OTLPEndpoint != "http://localhost:6006/v1/traces" {
+		t.Errorf("Phoenix.OTLPEndpoint = %q", cfg.Phoenix.OTLPEndpoint)
 	}
 }
 
@@ -165,5 +174,53 @@ func TestApplyCLI_EmptyFlagPreservesValue(t *testing.T) {
 	config.ApplyCLI(cfg, config.CLIFlags{})
 	if cfg.LogLevel != "debug" {
 		t.Errorf("LogLevel = %q, want debug (unchanged)", cfg.LogLevel)
+	}
+}
+
+func TestLoadDatabaseAndEmbeddingConfig(t *testing.T) {
+	path := writeTemp(t, `listen_addr: ":11434"
+ollama_url: "http://127.0.0.1:11435"
+database:
+  enabled: true
+  url: "postgres://llama:line@localhost:5432/llama_line?sslmode=disable"
+  max_conns: 8
+  run_migrations: true
+  persist_app_logs: true
+  persist_request_bodies: true
+  body_read_enabled: true
+  retention_days: 30
+embeddings:
+  enabled: true
+  model: "qwen3-embedding:0.6b"
+  dimension: 768
+  worker_count: 1
+  max_chunk_chars: 4000
+`)
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Database.Enabled || cfg.Database.URL == "" || cfg.Database.MaxConns != 8 {
+		t.Fatalf("database config not loaded: %+v", cfg.Database)
+	}
+	if !cfg.Database.PersistAppLogs || !cfg.Database.PersistRequestBodies || !cfg.Database.BodyReadEnabled {
+		t.Fatalf("database persistence flags not loaded: %+v", cfg.Database)
+	}
+	if !cfg.Embeddings.Enabled || cfg.Embeddings.Model != "qwen3-embedding:0.6b" || cfg.Embeddings.Dimension != 768 {
+		t.Fatalf("embedding config not loaded: %+v", cfg.Embeddings)
+	}
+}
+
+func TestLoad_PhoenixEnabledRequiresEndpoint(t *testing.T) {
+	path := writeTemp(t, `listen_addr: ":11434"
+ollama_url: "http://127.0.0.1:11435"
+phoenix:
+  enabled: true
+`)
+
+	_, err := config.Load(path)
+	if err == nil {
+		t.Fatal("expected error when phoenix enabled without otlp_endpoint")
 	}
 }

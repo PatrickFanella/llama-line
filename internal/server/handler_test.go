@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -17,6 +18,8 @@ import (
 	"git.subcult.tv/PatrickFanella/llama-line/internal/proxy"
 	"git.subcult.tv/PatrickFanella/llama-line/internal/queue"
 	"git.subcult.tv/PatrickFanella/llama-line/internal/server"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func testLogger() *slog.Logger {
@@ -39,6 +42,8 @@ func testConfig(ollamaURL string) *config.Config {
 type testHarness struct {
 	serverURL string
 	queue     *queue.Queue
+	srv       *server.Server
+	cfg       *config.Config
 	cleanup   func()
 }
 
@@ -55,7 +60,7 @@ func newTestHarness(t *testing.T, ollamaHandler http.HandlerFunc) testHarness {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/broker/status", srv.HandleBrokerStatus)
-	mux.Handle("/", server.AuthMiddleware(cfg.Keys, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/", server.AuthMiddlewareFromKeys(cfg.Keys, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if server.IsInferenceEndpoint(r.URL.Path) {
 			srv.HandleInference(w, r)
 			return
@@ -75,7 +80,7 @@ func newTestHarness(t *testing.T, ollamaHandler http.HandlerFunc) testHarness {
 
 	t.Cleanup(cleanup)
 
-	return testHarness{serverURL: httpSrv.URL, queue: q, cleanup: cleanup}
+	return testHarness{serverURL: httpSrv.URL, queue: q, srv: srv, cfg: cfg, cleanup: cleanup}
 }
 
 func authedRequest(t *testing.T, method, url string, body io.Reader) *http.Request {
@@ -120,6 +125,12 @@ func waitForCondition(t *testing.T, timeout time.Duration, fn func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("condition not met before timeout")
+}
+
+func newRecordingTracer() (*sdktrace.TracerProvider, *tracetest.SpanRecorder) {
+	recorder := tracetest.NewSpanRecorder()
+	p := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	return p, recorder
 }
 
 func TestHandlerInference_QueuedSSEPosition(t *testing.T) {
@@ -198,6 +209,9 @@ func TestHandlerInference_QueuedSSEPosition(t *testing.T) {
 	if got["status"] != "queued" {
 		t.Fatalf("status = %v, want queued", got["status"])
 	}
+	if got["request_id"] == "" || got["request_id"] == nil {
+		t.Fatalf("request_id missing or empty in status event")
+	}
 
 	close(releaseBody)
 
@@ -270,5 +284,388 @@ func TestHandlerPassThrough(t *testing.T) {
 	}
 	if resp.Header.Get("X-Ollama-Broker") != "true" {
 		t.Fatalf("X-Ollama-Broker = %q, want true", resp.Header.Get("X-Ollama-Broker"))
+	}
+}
+
+func TestAuditLog_RedactsBodiesByDefaultAndReportsToolErrors(t *testing.T) {
+	harness := newTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"message":{"role":"assistant","content":"ok"}}`))
+	})
+
+	var audit bytes.Buffer
+	harness.srv.SetAuditLog(slog.New(slog.NewJSONHandler(&audit, nil)))
+
+	body := `{
+		"model":"qwen3:14b",
+		"stream":false,
+		"tools":[{"function":{"name":"web_fetch"}}],
+		"messages":[
+			{"role":"user","content":"research this"},
+			{"role":"tool","content":"{\"error\":\"Fetch failed: permission denied while trying to connect to the docker API at unix:///var/run/docker.sock\\n\"}"},
+			{"role":"tool","content":"ERROR: Tool \"file_write\" does not exist. Available tools: web_search, web_fetch"}
+		]
+	}`
+	req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/chat", strings.NewReader(body))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(audit.Bytes()), &entry); err != nil {
+		t.Fatalf("decode audit log: %v\n%s", err, audit.String())
+	}
+	if _, ok := entry["request_body"]; ok {
+		t.Fatal("request_body present by default, want redacted")
+	}
+	if _, ok := entry["response_body"]; ok {
+		t.Fatal("response_body present by default, want redacted")
+	}
+	if entry["request_body_bytes"] == nil || entry["response_body_bytes"] == nil {
+		t.Fatalf("body byte metadata missing: %v", entry)
+	}
+	if got := entry["request_tool_error_count"]; got != float64(2) {
+		t.Fatalf("request_tool_error_count = %v, want 2", got)
+	}
+	toolErrors, ok := entry["request_tool_errors"].([]any)
+	if !ok || len(toolErrors) != 2 || !strings.Contains(toolErrors[0].(string), "docker API") || !strings.Contains(toolErrors[1].(string), "does not exist") {
+		t.Fatalf("request_tool_errors = %#v, want docker API and missing-tool errors", entry["request_tool_errors"])
+	}
+	toolNames, ok := entry["request_tool_names"].([]any)
+	if !ok || len(toolNames) != 1 || toolNames[0] != "web_fetch" {
+		t.Fatalf("request_tool_names = %#v, want web_fetch", entry["request_tool_names"])
+	}
+}
+
+func TestAuditLog_FlagsMalformedUpstreamJSON(t *testing.T) {
+	harness := newTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"message":`))
+	})
+
+	var audit bytes.Buffer
+	harness.srv.SetAuditLog(slog.New(slog.NewJSONHandler(&audit, nil)))
+
+	req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/chat", strings.NewReader(`{"model":"qwen3:14b","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(audit.Bytes()), &entry); err != nil {
+		t.Fatalf("decode audit log: %v\n%s", err, audit.String())
+	}
+	if got := entry["response_json_valid"]; got != false {
+		t.Fatalf("response_json_valid = %v, want false", got)
+	}
+}
+
+func TestAuditLog_IncludesOllamaTokenCounts(t *testing.T) {
+	harness := newTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"response":"ok","done":true,"prompt_eval_count":12,"eval_count":34}`))
+	})
+
+	var audit bytes.Buffer
+	harness.srv.SetAuditLog(slog.New(slog.NewJSONHandler(&audit, nil)))
+
+	req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/generate", strings.NewReader(`{"model":"qwen3:14b","stream":false}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(audit.Bytes()), &entry); err != nil {
+		t.Fatalf("decode audit log: %v\n%s", err, audit.String())
+	}
+	if got := entry["prompt_tokens"]; got != float64(12) {
+		t.Fatalf("prompt_tokens = %v, want 12", got)
+	}
+	if got := entry["completion_tokens"]; got != float64(34) {
+		t.Fatalf("completion_tokens = %v, want 34", got)
+	}
+	if got := entry["total_tokens"]; got != float64(46) {
+		t.Fatalf("total_tokens = %v, want 46", got)
+	}
+}
+
+func TestAuditLog_IncludesZeroTokenCountsWhenMissing(t *testing.T) {
+	harness := newTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"response":"ok","done":true}`))
+	})
+
+	var audit bytes.Buffer
+	harness.srv.SetAuditLog(slog.New(slog.NewJSONHandler(&audit, nil)))
+
+	req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/generate", strings.NewReader(`{"model":"qwen3:14b","stream":false}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(audit.Bytes()), &entry); err != nil {
+		t.Fatalf("decode audit log: %v\n%s", err, audit.String())
+	}
+	if got := entry["prompt_tokens"]; got != float64(0) {
+		t.Fatalf("prompt_tokens = %v, want 0", got)
+	}
+	if got := entry["completion_tokens"]; got != float64(0) {
+		t.Fatalf("completion_tokens = %v, want 0", got)
+	}
+	if got := entry["total_tokens"]; got != float64(0) {
+		t.Fatalf("total_tokens = %v, want 0", got)
+	}
+}
+
+func TestAuditLog_IncludesZeroTokenCountsForMalformedResponse(t *testing.T) {
+	harness := newTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"response":`))
+	})
+
+	var audit bytes.Buffer
+	harness.srv.SetAuditLog(slog.New(slog.NewJSONHandler(&audit, nil)))
+
+	req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/generate", strings.NewReader(`{"model":"qwen3:14b","stream":false}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(audit.Bytes()), &entry); err != nil {
+		t.Fatalf("decode audit log: %v\n%s", err, audit.String())
+	}
+	if got := entry["response_json_valid"]; got != false {
+		t.Fatalf("response_json_valid = %v, want false", got)
+	}
+	if got := entry["prompt_tokens"]; got != float64(0) {
+		t.Fatalf("prompt_tokens = %v, want 0", got)
+	}
+	if got := entry["completion_tokens"]; got != float64(0) {
+		t.Fatalf("completion_tokens = %v, want 0", got)
+	}
+	if got := entry["total_tokens"]; got != float64(0) {
+		t.Fatalf("total_tokens = %v, want 0", got)
+	}
+}
+
+func TestAuditLog_IncludesBodiesForNonStreamingGenerateWhenEnabled(t *testing.T) {
+	harness := newTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"response":"ok","done":true}`))
+	})
+	harness.cfg.AuditLogIncludeBody = true
+
+	var audit bytes.Buffer
+	harness.srv.SetAuditLog(slog.New(slog.NewJSONHandler(&audit, nil)))
+
+	body := `{"model":"qwen3:14b","prompt":"hello","stream":false}`
+	req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/generate", strings.NewReader(body))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(audit.Bytes()), &entry); err != nil {
+		t.Fatalf("decode audit log: %v\n%s", err, audit.String())
+	}
+	if got := entry["request_body"]; got != body {
+		t.Fatalf("request_body = %v, want %s", got, body)
+	}
+	if got := entry["response_body"]; got != `{"response":"ok","done":true}` {
+		t.Fatalf("response_body = %v, want upstream body", got)
+	}
+}
+
+func TestPhoenixSpans_NilTracerDoesNotChangeInference(t *testing.T) {
+	harness := newTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"message":{"role":"assistant","content":"ok"},"done":true,"prompt_eval_count":3,"eval_count":4}`))
+	})
+
+	req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/chat", strings.NewReader(`{"model":"qwen3:14b","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed with nil tracer: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), `"content":"ok"`) {
+		t.Fatalf("body = %s, want upstream response", body)
+	}
+}
+
+func TestPhoenixSpans_EmitLLMAndToolSpans(t *testing.T) {
+	var count atomic.Int32
+	releaseHeaders := make(chan struct{})
+	releaseBody := make(chan struct{})
+	firstSeen := make(chan struct{}, 1)
+	harness := newTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch count.Add(1) {
+		case 1:
+			firstSeen <- struct{}{}
+			<-releaseHeaders
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-releaseBody
+			_, _ = w.Write([]byte(`{"response":"first"}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"message":{"role":"assistant","content":"ok"},"done":true,"prompt_eval_count":12,"eval_count":34}`))
+		}
+	})
+
+	provider, recorder := newRecordingTracer()
+	defer func() { _ = provider.Shutdown(context.Background()) }()
+	harness.srv.SetTracer(provider.Tracer("test"))
+
+	firstRespCh := make(chan *http.Response, 1)
+	firstErrCh := make(chan error, 1)
+	go func() {
+		req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/generate", strings.NewReader(`{"model":"qwen3:14b","stream":false}`))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			firstErrCh <- err
+			return
+		}
+		firstRespCh <- resp
+	}()
+
+	select {
+	case <-firstSeen:
+	case err := <-firstErrCh:
+		t.Fatalf("first request failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first upstream request")
+	}
+
+	body := `{
+		"model":"qwen3:14b",
+		"stream":false,
+		"tools":[{"function":{"name":"web_fetch"}}],
+		"messages":[
+			{"role":"user","content":"research this"},
+			{"role":"tool","content":"{\"error\":\"Fetch failed\"}"}
+		]
+	}`
+	req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/chat", strings.NewReader(body))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+
+	time.Sleep(100 * time.Millisecond)
+	close(releaseHeaders)
+	close(releaseBody)
+	select {
+	case resp := <-firstRespCh:
+		defer resp.Body.Close()
+		_, _ = io.ReadAll(resp.Body)
+	case err := <-firstErrCh:
+		t.Fatalf("first request failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first response")
+	}
+
+	spans := recorder.Ended()
+	if len(spans) == 0 {
+		t.Fatal("no spans recorded")
+	}
+	findSpan := func(name string) sdktrace.ReadOnlySpan {
+		for _, span := range spans {
+			if span.Name() == name {
+				return span
+			}
+		}
+		return nil
+	}
+	var attrs map[string]any
+	for _, span := range spans {
+		if span.Name() != "llama-line.request" {
+			continue
+		}
+		candidate := map[string]any{}
+		for _, a := range span.Attributes() {
+			candidate[string(a.Key)] = a.Value.AsInterface()
+		}
+		if candidate["llm.input_messages.0.message.content"] == "research this" {
+			attrs = candidate
+			break
+		}
+	}
+	if attrs == nil {
+		t.Fatal("missing target root LLM span")
+	}
+	for _, want := range []struct {
+		k string
+		v any
+	}{
+		{"openinference.span.kind", "LLM"},
+		{"llm.model_name", "qwen3:14b"},
+		{"llama_line.client", "test"},
+		{"llama_line.path", "/api/chat"},
+		{"llama_line.status", "success"},
+		{"llm.token_count.prompt", int64(12)},
+		{"llm.token_count.completion", int64(34)},
+		{"llm.token_count.total", int64(46)},
+		{"llm.input_messages.0.message.role", "user"},
+		{"llm.input_messages.0.message.content", "research this"},
+		{"llm.output_messages.0.message.role", "assistant"},
+		{"llm.output_messages.0.message.content", "ok"},
+	} {
+		if got := attrs[want.k]; got != want.v {
+			t.Fatalf("%s = %v, want %v", want.k, got, want.v)
+		}
+	}
+	if findSpan("llm.queue_wait") == nil {
+		t.Fatal("missing queue wait span")
+	}
+	if findSpan("llm.upstream_call") == nil {
+		t.Fatal("missing upstream span")
+	}
+	tool := findSpan("tool.call")
+	if tool == nil {
+		t.Fatal("missing tool span")
+	}
+	toolAttrs := map[string]any{}
+	for _, a := range tool.Attributes() {
+		toolAttrs[string(a.Key)] = a.Value.AsInterface()
+	}
+	if toolAttrs["openinference.span.kind"] != "TOOL" {
+		t.Fatalf("tool span kind = %v, want TOOL", toolAttrs["openinference.span.kind"])
+	}
+	if toolAttrs["tool.name"] != "web_fetch" {
+		t.Fatalf("tool.name = %v, want web_fetch", toolAttrs["tool.name"])
+	}
+	if toolAttrs["tool.error"] != "Fetch failed" {
+		t.Fatalf("tool.error = %v, want Fetch failed", toolAttrs["tool.error"])
 	}
 }

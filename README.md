@@ -123,6 +123,17 @@ CLI flags > env vars > config file > defaults
 | `heartbeat_interval_secs` | int | `LLAMA_LINE_HEARTBEAT_INTERVAL_SECS` | `5` | SSE heartbeat interval in seconds |
 | `ollama_retry_max_secs` | int | none | `60` | Max backoff seconds when upstream is unreachable |
 | `log_level` | string | `LLAMA_LINE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
+| `audit_log_path` | string | none | empty | JSONL metadata audit log path for non-streaming inference requests |
+| `audit_log_include_body` | bool | none | `false` | Include full request/response bodies in audit logs; keep disabled unless debugging locally |
+| `database.enabled` | bool | none | `false` | Enable Postgres persistence for request metadata and optional app logs/bodies |
+| `database.url` | string | none | empty | Postgres DSN; required when database persistence is enabled |
+| `database.persist_app_logs` | bool | none | `false` | Persist structured application logs to Postgres |
+| `database.persist_request_bodies` | bool | none | `false` | Persist request/response bodies to Postgres when `body_read_enabled` is also true |
+| `database.body_read_enabled` | bool | none | `false` | Second explicit gate for body storage/readback in DB-backed UI/search |
+| `embeddings.enabled` | bool | none | `false` | Enable pgvector migrations, async request embedding jobs, and semantic search |
+| `embeddings.model` | string | none | `qwen3-embedding:0.6b` | Ollama embedding model used with `/api/embed` |
+| `phoenix.enabled` | bool | none | `false` | Emit OpenInference-compatible OTLP traces to Arize Phoenix |
+| `phoenix.otlp_endpoint` | string | none | empty | Phoenix OTLP HTTP endpoint, e.g. `http://localhost:6006/v1/traces` |
 | `keys` | list | none | required | API key list `[{name, key}]` |
 
 ### Example config
@@ -136,11 +147,85 @@ queue_wait_timeout_secs: 600
 heartbeat_interval_secs: 5
 ollama_retry_max_secs: 60
 log_level: info
+audit_log_path: ""
+audit_log_include_body: false
+database:
+  enabled: false
+  url: "postgres://llama:line@127.0.0.1:5432/llama_line?sslmode=disable"
+  max_conns: 4
+  run_migrations: true
+  persist_app_logs: false
+  persist_request_bodies: false
+  body_read_enabled: false
+  retention_days: 30
+embeddings:
+  enabled: false
+  model: qwen3-embedding:0.6b
+  dimension: 768
+  worker_count: 1
+  max_chunk_chars: 4000
+phoenix:
+  enabled: false
+  otlp_endpoint: "http://localhost:6006/v1/traces"
 keys:
   - name: my-app
     key: change-me
   - name: second-app
     key: change-me-too
+```
+
+### Auditing Tool Failures
+
+Audit logs redact bodies by default and include metadata such as advertised tool names, body sizes, malformed JSON detection, and tool error summaries found in prior tool messages.
+
+If tool calls fail with `permission denied while trying to connect to the docker API at unix:///var/run/docker.sock`, llama-line is not the failing component. The client-side tool executor is trying to use Docker without socket access. Fix the executor runtime by granting Docker socket access to its service user, configuring rootless Docker, or disabling Docker-backed tool execution.
+
+### Postgres Persistence, Search, and Stats
+
+Database persistence is disabled by default. When enabled, llama-line writes request metadata to Postgres asynchronously and can also persist app logs and full request/response bodies.
+
+Full bodies may contain prompts, secrets, tool outputs, and private model responses. Keep `persist_request_bodies` and `body_read_enabled` disabled unless storage and access controls are acceptable.
+
+Embeddings are optional and require pgvector. Enable `embeddings.enabled` only after the base database path works. Current schema expects `dimension: 768`.
+
+Admin DB endpoints:
+
+- `GET /admin/search/logs` — full-text app-log search
+- `GET /admin/search/requests` — full-text request/audit search
+- `POST /admin/search/semantic` — pgvector semantic search over request chunks
+- `GET /admin/stats/summary` — ops/quality counters, token totals, and latency percentiles
+
+### Phoenix Observability
+
+llama-line can emit OpenInference-compatible OTLP traces to Arize Phoenix while keeping native Postgres stats/search.
+
+Start Phoenix locally or on almaz:
+
+```bash
+docker compose -f docker/phoenix.yml up
+```
+
+Phoenix UI: `http://localhost:6006`.
+
+Configure llama-line:
+
+```yaml
+phoenix:
+  enabled: true
+  otlp_endpoint: "http://localhost:6006/v1/traces"
+```
+
+If Phoenix and llama-line share a Docker network, use `http://phoenix:6006/v1/traces`. If Phoenix runs on almaz and llama-line is outside that network, use `http://almaz:6006/v1/traces`.
+
+Each non-streaming inference request emits a root LLM span with model, client, status, input/output messages, token counts, and child spans for queue wait, upstream call, and tool calls/errors. Token counts are parsed from Ollama `prompt_eval_count` and `eval_count` when present.
+
+Human feedback can be proxied to Phoenix:
+
+```bash
+curl -X POST http://localhost:11434/admin/feedback \
+  -H "X-Admin-Key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"span_id":"<phoenix-span-id>","name":"quality","label":"positive","score":1,"explanation":"Good answer"}'
 ```
 
 ## API Keys
@@ -211,6 +296,12 @@ make run
 ```
 
 `make run` starts the broker with `config.example.yaml`.
+
+```bash
+make restart
+```
+
+`make restart` builds, installs to `/usr/local/bin/llama-line`, stops any broker recorded in `tmp/llama-line.pid`, and runs the installed binary in the foreground with `config.yaml` so logs stream in your terminal. Override with `RUN_BIN=...`, `RUN_CONFIG=...`, or `PID_FILE=...`.
 
 ```bash
 go test ./...

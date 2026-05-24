@@ -27,6 +27,9 @@ func Load(path string) (*Config, error) {
 	}
 
 	applyDefaults(&cfg)
+	if cfg.Phoenix.Enabled && cfg.Phoenix.OTLPEndpoint == "" {
+		return nil, fmt.Errorf("config: phoenix.otlp_endpoint must be set when phoenix.enabled is true")
+	}
 	return &cfg, nil
 }
 
@@ -95,5 +98,26 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = "info"
+	}
+	if cfg.Database.MaxConns == 0 {
+		cfg.Database.MaxConns = 4
+	}
+	if cfg.Database.RetentionDays == 0 {
+		cfg.Database.RetentionDays = 30
+	}
+	if cfg.Database.Enabled && cfg.Database.URL == "" {
+		cfg.Database.URL = "postgres://llama:line@localhost:5432/llama_line?sslmode=disable"
+	}
+	if cfg.Embeddings.Model == "" {
+		cfg.Embeddings.Model = "qwen3-embedding:0.6b"
+	}
+	if cfg.Embeddings.Dimension == 0 {
+		cfg.Embeddings.Dimension = 768
+	}
+	if cfg.Embeddings.WorkerCount == 0 {
+		cfg.Embeddings.WorkerCount = 1
+	}
+	if cfg.Embeddings.MaxChunkChars == 0 {
+		cfg.Embeddings.MaxChunkChars = 4000
 	}
 }
