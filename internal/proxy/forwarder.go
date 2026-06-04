@@ -102,6 +102,10 @@ func (f *Forwarder) Forward(ctx context.Context, r *queue.Request) queue.Result 
 			return queue.Result{Resp: resp}
 		}
 
+		if isContextError(err) || ctx.Err() != nil {
+			return queue.Result{Err: err}
+		}
+
 		// Only retry on connection-level errors.
 		if !isConnError(err) {
 			return queue.Result{Err: err}
@@ -130,6 +134,10 @@ func (f *Forwarder) Forward(ctx context.Context, r *queue.Request) queue.Result 
 			backoff = maxBackoff
 		}
 	}
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func buildTargetURL(base string, orig *url.URL) (string, error) {

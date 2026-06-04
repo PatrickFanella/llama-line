@@ -14,6 +14,22 @@ import (
 	"log/slog"
 	"os"
 )
+type unavailableRecorder struct {
+	count int
+}
+
+func (r *unavailableRecorder) RecordOllamaUnavailable() {
+	r.count++
+}
+
+type unavailableAlerter struct {
+	count int
+}
+
+func (a *unavailableAlerter) AlertOllamaUnavailable() {
+	a.count++
+}
+
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
@@ -130,5 +146,39 @@ func TestForward_ContextCancelDuringRetry(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Error("timed out waiting for cancelled result")
+	}
+}
+
+func TestForward_ClientDeadlineBeforeUpstreamHeaders_DoesNotAlertOllamaUnavailable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	recorder := &unavailableRecorder{}
+	alerter := &unavailableAlerter{}
+	f := proxy.New(srv.URL, 2, testLogger())
+	f.SetMetrics(recorder)
+	f.SetAlerter(alerter)
+	r := makeRequest("1", "client", "POST", "/api/generate", nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	r.Ctx = ctx
+
+	result := f.Forward(ctx, r)
+	if result.Err == nil {
+		t.Fatal("expected context deadline error")
+	}
+	if recorder.count != 0 {
+		t.Fatalf("ollama unavailable metric count = %d, want 0", recorder.count)
+	}
+	if alerter.count != 0 {
+		t.Fatalf("ollama unavailable alert count = %d, want 0", alerter.count)
+	}
+	select {
+	case update := <-r.StatusCh:
+		t.Fatalf("unexpected status update: %+v", update)
+	default:
 	}
 }
