@@ -6,6 +6,7 @@ import tailwindcss from '@tailwindcss/vite'
 const GO_TARGET = process.env.LLAMA_LINE_TARGET || 'http://127.0.0.1:11434'
 
 export default defineConfig({
+  base: '/ui/',
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: { '@': path.resolve(__dirname, './src') },

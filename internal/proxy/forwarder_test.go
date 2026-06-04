@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 )
+
 type unavailableRecorder struct {
 	count int
 }
@@ -29,7 +30,6 @@ type unavailableAlerter struct {
 func (a *unavailableAlerter) AlertOllamaUnavailable() {
 	a.count++
 }
-
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))

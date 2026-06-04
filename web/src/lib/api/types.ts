@@ -1,19 +1,38 @@
 // API response types matching internal/server/*.go
 
 export interface BrokerStatus {
-  ok: boolean
-  in_flight: boolean
-  in_flight_client?: string
-  in_flight_id?: string
+  ok?: boolean
+  in_flight?: boolean
   queue_depth: number
   max_depth: number
+  in_flight_client?: string
+  in_flight_id?: string
+  connected_clients?: number
+  queue?: QueueItem[]
   upstreams: UpstreamStatus[]
+  cache_stats?: Array<{
+    client: string
+    hits: number
+    misses: number
+    size: number
+  }>
 }
 
 export interface UpstreamStatus {
   name: string
   url: string
-  healthy: boolean
+  healthy?: boolean
+  models?: string[]
+  queue_depth: number
+  max_depth: number
+  in_flight_client?: string
+  in_flight_id?: string
+  in_flight_priority?: number
+  in_flight_enqueued_at?: string
+  in_flight_started_at?: string
+  in_flight_job_seconds?: number
+  in_flight_total_seconds?: number
+  queue: QueueItem[]
 }
 
 export interface QueueItem {
@@ -22,7 +41,7 @@ export interface QueueItem {
   priority: number
   position: number
   enqueued_at: string
-  wait_seconds: number
+  wait_seconds?: number
 }
 
 export interface QueueSnapshot {
@@ -36,7 +55,10 @@ export interface InflightInfo {
   id?: string
   client?: string
   priority?: number
+  enqueued_at?: string
   started_at?: string
+  job_seconds?: number
+  total_seconds?: number
 }
 
 export interface ApiKey {

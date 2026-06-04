@@ -70,6 +70,7 @@ Cargo.lock
 *.sqlite
 *.sqlite3
 postgres-data/
+/backups/
 
 # Terraform / infra
 .terraform/

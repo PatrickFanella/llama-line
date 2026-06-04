@@ -22,6 +22,14 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "add-app" {
+		if err := runAddApp(os.Args[2:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	configPath := flag.String("config", "config.yaml", "Path to config file")
 	logLevel := flag.String("log-level", "", "Override log level (debug|info|warn|error)")
 	version := flag.Bool("version", false, "Print version and exit")
@@ -74,7 +82,7 @@ func main() {
 	var stopEmbeddingWorkers func()
 
 	// Build primary queue and forwarder (server.New wires additional upstreams internally).
-	q := queue.New(cfg.MaxQueueDepth)
+	q := queue.New(primaryQueueMaxDepth(cfg, upstreams))
 	fwd := proxy.New(upstreams[0].URL, cfg.OllamaRetryMaxSecs, log)
 	requestTimeout := time.Duration(cfg.RequestTimeoutSecs) * time.Second
 	queueWaitTimeout := time.Duration(cfg.QueueWaitTimeoutSecs) * time.Second
@@ -82,14 +90,14 @@ func main() {
 	srv := server.New(cfg, q, fwd, log)
 	srv.SetLogBroadcaster(logBroadcaster)
 	srv.SetStore(store)
-	if tr, shutdown, err := tracer.New(ctx, cfg.Phoenix); err != nil {
+	if tracerManager, err := tracer.NewManager(ctx, cfg.Phoenix); err != nil {
 		fmt.Fprintf(os.Stderr, "error initializing phoenix tracer: %v\n", err)
 		os.Exit(1)
 	} else {
-		defer shutdown()
-		if tr != nil {
-			srv.SetTracer(tr)
-			log.Info("phoenix tracing enabled", "endpoint", cfg.Phoenix.OTLPEndpoint)
+		defer tracerManager.Shutdown()
+		if cfg.Phoenix.Enabled {
+			srv.SetTracerResolver(tracerManager)
+			log.Info("phoenix tracing enabled", "endpoint", cfg.Phoenix.OTLPEndpoint, "project_mode", cfg.Phoenix.ProjectMode, "project_name", cfg.Phoenix.ProjectName)
 		}
 	}
 	if store != nil && cfg.Embeddings.Enabled {
@@ -193,4 +201,11 @@ func startAppLogPersistence(ctx context.Context, store *persistence.Store, b *lo
 		}
 	}()
 	return func() { close(stop); <-done }
+}
+
+func primaryQueueMaxDepth(cfg *config.Config, upstreams []config.UpstreamConfig) int {
+	if len(upstreams) > 0 && upstreams[0].MaxQueueDepth > 0 {
+		return upstreams[0].MaxQueueDepth
+	}
+	return cfg.MaxQueueDepth
 }

@@ -39,21 +39,33 @@ export function useDropRequest() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: (id: string) => api.dropRequest(id),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: KEYS.queue }); qc.invalidateQueries({ queryKey: KEYS.uiStatus }) },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: KEYS.queue })
+      qc.invalidateQueries({ queryKey: KEYS.uiStatus })
+      qc.invalidateQueries({ queryKey: KEYS.broker })
+    },
   })
 }
 export function useDrainQueue() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: api.drainQueue,
-    onSuccess: () => { qc.invalidateQueries({ queryKey: KEYS.queue }); qc.invalidateQueries({ queryKey: KEYS.uiStatus }) },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: KEYS.queue })
+      qc.invalidateQueries({ queryKey: KEYS.uiStatus })
+      qc.invalidateQueries({ queryKey: KEYS.broker })
+    },
   })
 }
 export function useCancelInflight() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: api.cancelInflight,
-    onSuccess: () => { qc.invalidateQueries({ queryKey: KEYS.inflight }); qc.invalidateQueries({ queryKey: KEYS.uiStatus }) },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: KEYS.inflight })
+      qc.invalidateQueries({ queryKey: KEYS.uiStatus })
+      qc.invalidateQueries({ queryKey: KEYS.broker })
+    },
   })
 }
 export function useCreateKey() {

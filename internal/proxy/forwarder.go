@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
+	"git.subcult.tv/PatrickFanella/llama-line/internal/config"
 	"git.subcult.tv/PatrickFanella/llama-line/internal/queue"
 )
 
@@ -33,6 +35,7 @@ type Forwarder struct {
 	log          *slog.Logger
 	met          OllamaUnavailableRecorder // nil if metrics disabled
 	alerter      OllamaUnavailableAlerter  // nil if alerting disabled
+	outboundAuth config.UpstreamAuthConfig
 }
 
 // New creates a Forwarder targeting ollamaURL.
@@ -58,6 +61,11 @@ func (f *Forwarder) SetMetrics(m OllamaUnavailableRecorder) {
 // SetAlerter attaches an OllamaUnavailableAlerter to the forwarder.
 func (f *Forwarder) SetAlerter(a OllamaUnavailableAlerter) {
 	f.alerter = a
+}
+
+// SetOutboundAuth configures credentials added to requests sent to this upstream.
+func (f *Forwarder) SetOutboundAuth(auth config.UpstreamAuthConfig) {
+	f.outboundAuth = auth
 }
 
 // Forward implements queue.ForwardFn.
@@ -89,13 +97,14 @@ func (f *Forwarder) Forward(ctx context.Context, r *queue.Request) queue.Result 
 			return queue.Result{Err: fmt.Errorf("proxy: clone request: %w", err)}
 		}
 		for k, vv := range r.HTTPReq.Header {
-			if k == "Authorization" {
+			if strings.EqualFold(k, "Authorization") {
 				continue
 			}
 			for _, v := range vv {
 				req.Header.Add(k, v)
 			}
 		}
+		f.applyOutboundAuth(req)
 
 		resp, err := f.client.Do(req)
 		if err == nil {
@@ -158,4 +167,13 @@ func isConnError(err error) bool {
 	// connection refused, no such host, etc.
 	var opErr *net.OpError
 	return errors.As(err, &opErr)
+}
+
+func (f *Forwarder) applyOutboundAuth(req *http.Request) {
+	switch f.outboundAuth.Type {
+	case "bearer":
+		if f.outboundAuth.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+f.outboundAuth.Token)
+		}
+	}
 }

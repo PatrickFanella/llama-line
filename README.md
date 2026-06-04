@@ -2,7 +2,7 @@
 
 `llama-line` is a Go HTTP broker/gateway for `ollama`.
 Clients connect to `llama-line` instead of talking to `ollama` directly.
-It serialises GPU inference into a strict FIFO queue, streams SSE queue status to waiting clients on the same connection, then forwards the upstream response when dequeued.
+It serialises GPU inference through a priority queue: higher-priority requests go first, and equal priorities are FIFO. It streams SSE queue status to waiting clients on the same connection, then forwards the upstream response when dequeued.
 Non-inference endpoints are proxied immediately.
 
 ## Overview
@@ -22,8 +22,8 @@ Client → llama-line (:11434) → ollama (:11435)
 
 ### Key features
 
-- Strict FIFO queue for inference requests
-- One in-flight inference request at a time
+- Priority queue for inference requests: higher priority first, equal priority FIFO
+- One in-flight request per upstream; multiple upstreams can run concurrently
 - SSE queue-position and elapsed-wait updates while queued
 - Immediate proxying for non-inference endpoints
 - Disconnect handling for queued and in-flight clients
@@ -32,6 +32,11 @@ Client → llama-line (:11434) → ollama (:11435)
 - Static API-key auth
 
 ## How It Works
+
+### Web UI
+
+- Local: `http://127.0.0.1:11434/ui/`
+- Public: `https://llama-line.subcult.tv/ui/` behind Authelia
 
 ### Request lifecycle
 
@@ -56,6 +61,33 @@ Inference requests are queued:
 - `/v1/embeddings`
 
 All other routes are proxied immediately without queuing.
+
+### OCQ upstream on almaz
+
+llama-line can route `opencode*` models to OCQ on almaz as a normal upstream.
+Client `Authorization` is used only by llama-line; it is not forwarded upstream.
+Configure a per-upstream bearer token and send it to OCQ:
+
+```yaml
+upstreams:
+  - name: ocq-almaz
+    url: http://almaz:8088
+    models:
+      - "opencode*"
+    auth:
+      type: bearer
+      token_env: OCQ_GATEWAY_KEY
+```
+
+OCQ owns OpenCode sessions for this path. Example request:
+
+```json
+{"model":"opencode-gpt","messages":[{"role":"user","content":"hi"}],"stream":false,"ocq_session_id":"keep-me"}
+```
+
+If OCQ returns `x-ocq-session`, llama-line copies it to the response header when possible.
+Under SSE/status flushing this header is best-effort; for non-streaming JSON responses,
+llama-line also injects `ocq_session_id` into the body when the upstream header is present.
 
 ### SSE status events
 
@@ -107,6 +139,15 @@ sudo cp bin/llama-line /usr/local/bin/llama-line
 
 ## Configuration
 
+Operational notes live in:
+
+- `docs/app.md` — full app/operator guide, including `add-app`
+- `docs/operations/configuration.md` — local config boundaries and sensitive files
+- `docs/operations/runtime.md` — systemd/manual runtime
+- `docs/operations/backups.md` — Postgres backup/restore
+- `docs/operations/phoenix.md` — Phoenix data/auth notes
+- `docs/operations/evals.md` — Phoenix dataset/eval workflow
+
 Config loading priority:
 
 ```text
@@ -115,13 +156,13 @@ CLI flags > env vars > config file > defaults
 
 | Field | Type | Env Var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `listen_addr` | string | `LLAMA_LINE_LISTEN_ADDR` | `:11435` | Address to listen on |
-| `ollama_url` | string | `LLAMA_LINE_OLLAMA_URL` | required | Upstream `ollama` URL |
-| `max_queue_depth` | int | `LLAMA_LINE_MAX_QUEUE_DEPTH` | `10` | Max queued requests before `503` |
+| `listen_addr` | string | `LLAMA_LINE_LISTEN_ADDR` | required | Address to listen on; must be set in config (see `config.example.yaml`: `0.0.0.0:11434`) |
+| `ollama_url` | string | `LLAMA_LINE_OLLAMA_URL` | required unless `upstreams` is set | Legacy single-upstream Ollama URL; ignored when `upstreams` is non-empty |
+| `max_queue_depth` | int | `LLAMA_LINE_MAX_QUEUE_DEPTH` | `20` | Max queued requests per upstream before `503` |
 | `request_timeout_secs` | int | `LLAMA_LINE_REQUEST_TIMEOUT_SECS` | `300` | Per-request timeout in seconds |
 | `queue_wait_timeout_secs` | int | `LLAMA_LINE_QUEUE_WAIT_TIMEOUT_SECS` | `600` | Max queue wait in seconds |
 | `heartbeat_interval_secs` | int | `LLAMA_LINE_HEARTBEAT_INTERVAL_SECS` | `5` | SSE heartbeat interval in seconds |
-| `ollama_retry_max_secs` | int | none | `60` | Max backoff seconds when upstream is unreachable |
+| `ollama_retry_max_secs` | int | `LLAMA_LINE_OLLAMA_RETRY_MAX_SECS` | `60` | Max backoff seconds when upstream is unreachable |
 | `log_level` | string | `LLAMA_LINE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
 | `audit_log_path` | string | none | empty | JSONL metadata audit log path for non-streaming inference requests |
 | `audit_log_include_body` | bool | none | `false` | Include full request/response bodies in audit logs; keep disabled unless debugging locally |
@@ -134,14 +175,16 @@ CLI flags > env vars > config file > defaults
 | `embeddings.model` | string | none | `qwen3-embedding:0.6b` | Ollama embedding model used with `/api/embed` |
 | `phoenix.enabled` | bool | none | `false` | Emit OpenInference-compatible OTLP traces to Arize Phoenix |
 | `phoenix.otlp_endpoint` | string | none | empty | Phoenix OTLP HTTP endpoint, e.g. `http://localhost:6006/v1/traces` |
+| `phoenix.project_name` | string | none | `llama-line` | Phoenix project for static trace routing |
+| `phoenix.project_mode` | string | none | `static` | `static` uses `project_name`; `client` routes traces to projects named after API key clients |
 | `keys` | list | none | required | API key list `[{name, key}]` |
 
 ### Example config
 
 ```yaml
-listen_addr: ":11435"
+listen_addr: "0.0.0.0:11434"
 ollama_url: "http://127.0.0.1:11435"
-max_queue_depth: 10
+max_queue_depth: 20
 request_timeout_secs: 300
 queue_wait_timeout_secs: 600
 heartbeat_interval_secs: 5
@@ -167,11 +210,38 @@ embeddings:
 phoenix:
   enabled: false
   otlp_endpoint: "http://localhost:6006/v1/traces"
+  project_name: "llama-line"
+  project_mode: "static"
 keys:
   - name: my-app
     key: change-me
   - name: second-app
     key: change-me-too
+upstreams:
+  - name: ollama
+    url: http://127.0.0.1:11435
+    # no models — fallback for normal Ollama requests
+  - name: ocq-almaz
+    url: http://almaz:8088
+    models:
+      - "opencode*"
+    auth:
+      type: bearer
+      token_env: OCQ_GATEWAY_KEY
+```
+
+### Add an app/key
+
+Interactive helper:
+
+```bash
+llama-line add-app --config config.yaml
+```
+
+It prompts for app settings, generates a UUID API key, appends it under `keys:`, then asks before running `systemctl restart llama-line`. For config-only updates:
+
+```bash
+llama-line add-app --config config.yaml --no-reload
 ```
 
 ### Auditing Tool Failures
@@ -227,6 +297,15 @@ curl -X POST http://localhost:11434/admin/feedback \
   -H "Content-Type: application/json" \
   -d '{"span_id":"<phoenix-span-id>","name":"quality","label":"positive","score":1,"explanation":"Good answer"}'
 ```
+
+Bootstrap managed Phoenix projects, annotation configs, prompt registry entries,
+seed datasets, and baseline experiment shells:
+
+```bash
+python3 scripts/phoenix_bootstrap.py --base-url http://10.0.0.200:6006
+```
+
+If Phoenix auth is enabled, also pass `--api-key <system-key>`.
 
 ## API Keys
 

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -27,10 +28,34 @@ func Load(path string) (*Config, error) {
 	}
 
 	applyDefaults(&cfg)
+	if err := resolveUpstreamAuth(&cfg); err != nil {
+		return nil, err
+	}
 	if cfg.Phoenix.Enabled && cfg.Phoenix.OTLPEndpoint == "" {
 		return nil, fmt.Errorf("config: phoenix.otlp_endpoint must be set when phoenix.enabled is true")
 	}
+	if cfg.Phoenix.Enabled && cfg.Phoenix.ProjectMode != "" && cfg.Phoenix.ProjectMode != "static" && cfg.Phoenix.ProjectMode != "client" {
+		return nil, fmt.Errorf("config: phoenix.project_mode must be static or client")
+	}
 	return &cfg, nil
+}
+
+func resolveUpstreamAuth(cfg *Config) error {
+	for i := range cfg.Upstreams {
+		auth := &cfg.Upstreams[i].Auth
+		auth.Type = strings.ToLower(strings.TrimSpace(auth.Type))
+		switch auth.Type {
+		case "", "none":
+			auth.Type = ""
+		case "bearer":
+			if auth.TokenEnv != "" {
+				auth.Token = os.Getenv(auth.TokenEnv)
+			}
+		default:
+			return fmt.Errorf("config: upstreams[%d].auth.type must be bearer or none", i)
+		}
+	}
+	return nil
 }
 
 // ApplyEnv overlays environment variables onto cfg.
@@ -119,5 +144,11 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Embeddings.MaxChunkChars == 0 {
 		cfg.Embeddings.MaxChunkChars = 4000
+	}
+	if cfg.Phoenix.ProjectMode == "" {
+		cfg.Phoenix.ProjectMode = "static"
+	}
+	if cfg.Phoenix.ProjectName == "" {
+		cfg.Phoenix.ProjectName = "llama-line"
 	}
 }

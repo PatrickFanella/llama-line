@@ -62,6 +62,32 @@ func isStreamingRequest(bodyBytes []byte) bool {
 	return v.Stream != nil && *v.Stream
 }
 
+func isOCQSessionRequest(model, upstreamName string) bool {
+	model = strings.ToLower(model)
+	upstreamName = strings.ToLower(upstreamName)
+	return strings.HasPrefix(model, "opencode") || strings.Contains(upstreamName, "ocq")
+}
+
+func injectOCQSession(bodyBytes []byte, sessionID string) []byte {
+	if sessionID == "" || len(bodyBytes) == 0 {
+		return bodyBytes
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &obj); err != nil {
+		return bodyBytes
+	}
+	sessionBytes, err := json.Marshal(sessionID)
+	if err != nil {
+		return bodyBytes
+	}
+	obj["ocq_session_id"] = sessionBytes
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return bodyBytes
+	}
+	return out
+}
+
 // HandleInference enqueues the request, streams SSE status updates while waiting,
 // then pipes the ollama response when dequeued.
 //
@@ -81,16 +107,20 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	}
 
+	upstreamIdx := s.router.Resolve(model)
+	entry := &s.upstreamEntries[upstreamIdx]
+	sessionful := isOCQSessionRequest(model, entry.cfg.Name)
+
 	// Compute request hash for dedup/cache (only for non-streaming requests).
 	streaming := isStreamingRequest(bodyBytes)
 	var reqHash string
 	var hashOK bool
-	if !streaming {
+	if !sessionful && !streaming {
 		reqHash, hashOK = dedup.HashRequest(bodyBytes)
 	}
 
 	// ── Cache check ──────────────────────────────────────────────────────────
-	if hashOK && !streaming {
+	if !sessionful && hashOK && !streaming {
 		cacheTTL := clientCacheTTLFromCtx(r.Context())
 		cacheMax := clientCacheMaxFromCtx(r.Context())
 		if c := s.clientCache(clientName, cacheTTL, cacheMax); c != nil {
@@ -114,7 +144,7 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ── Dedup check (subscribe to existing in-flight) ─────────────────────
-	if hashOK && clientDeduplicateFromCtx(r.Context()) {
+	if !sessionful && hashOK && clientDeduplicateFromCtx(r.Context()) {
 		if waiter, ok := s.deduplicator.Subscribe(reqHash); ok {
 			// Another request with the same hash is already in-flight.
 			// Wait for its result.
@@ -139,12 +169,14 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 				if result.Cancel != nil {
 					defer result.Cancel()
 				}
+				copyOCQResponseHeaders(w, result.Resp)
 				var respBodyBytes []byte
 				if !streaming && result.Resp != nil && result.Resp.Body != nil {
 					var readErr error
 					respBodyBytes, readErr = io.ReadAll(result.Resp.Body)
 					result.Resp.Body.Close()
 					if readErr == nil {
+						respBodyBytes = injectOCQSession(respBodyBytes, result.Resp.Header.Get("x-ocq-session"))
 						result.Resp.Body = io.NopCloser(bytes.NewReader(respBodyBytes))
 					} else {
 						result.Resp.Body = io.NopCloser(bytes.NewReader(nil))
@@ -165,10 +197,6 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ── Normal queue path ─────────────────────────────────────────────────
-	// Resolve upstream for this model.
-	upstreamIdx := s.router.Resolve(model)
-	entry := &s.upstreamEntries[upstreamIdx]
-
 	snap := entry.queue.Snapshot()
 	if snap.Depth >= snap.MaxDepth {
 		writeError(w, http.StatusServiceUnavailable, "queue full", snap.Depth, snap.MaxDepth)
@@ -217,7 +245,7 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 
 	// Register in deduplicator before we start waiting (so concurrent arrivals
 	// can subscribe while this request is in the queue / in-flight).
-	if hashOK && clientDeduplicateFromCtx(r.Context()) {
+	if !sessionful && hashOK && clientDeduplicateFromCtx(r.Context()) {
 		s.deduplicator.Register(reqHash)
 	}
 
@@ -244,14 +272,26 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			s.log.Info("client disconnected while queued", "client", clientName, "id", req.ID)
-			if hashOK && clientDeduplicateFromCtx(r.Context()) {
+			if !sessionful && hashOK && clientDeduplicateFromCtx(r.Context()) {
 				s.deduplicator.Publish(reqHash, queue.Result{Err: r.Context().Err()}, nil)
 			}
 			return
 
 		case update := <-req.StatusCh:
 			update.RequestID = req.ID
-			WriteStatusEvent(w, update)
+			if err := WriteStatusEvent(w, update); err != nil {
+				return
+			}
+			if update.Status == "dropped_by_admin" {
+				s.log.Info("request completed",
+					"status", "dropped_by_admin",
+					"client", clientName,
+					"id", req.ID,
+					"model", model,
+					"duration_ms", time.Since(req.EnqueuedAt).Milliseconds(),
+				)
+				return
+			}
 
 		case <-heartbeat.C:
 			pos := entry.queue.Positions()[req.ID]
@@ -282,7 +322,7 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 				if s.met != nil {
 					s.met.RequestsTotal.WithLabelValues(clientName, "error").Inc()
 				}
-				if hashOK && clientDeduplicateFromCtx(r.Context()) {
+				if !sessionful && hashOK && clientDeduplicateFromCtx(r.Context()) {
 					s.deduplicator.Publish(reqHash, result, nil)
 				}
 				s.recordHistory(req, "error", elapsed, queueWait, upstream, model)
@@ -299,11 +339,12 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 				respBodyBytes, readErr = io.ReadAll(result.Resp.Body)
 				result.Resp.Body.Close()
 				if readErr == nil {
+					respBodyBytes = injectOCQSession(respBodyBytes, result.Resp.Header.Get("x-ocq-session"))
 					// Restore the body for PipeResponse.
 					result.Resp.Body = io.NopCloser(bytes.NewReader(respBodyBytes))
 
 					// Store in cache.
-					if hashOK {
+					if !sessionful && hashOK {
 						cacheTTL := clientCacheTTLFromCtx(r.Context())
 						cacheMax := clientCacheMaxFromCtx(r.Context())
 						if c := s.clientCache(clientName, cacheTTL, cacheMax); c != nil {
@@ -316,13 +357,14 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Fan out to dedup waiters.
-			if hashOK && clientDeduplicateFromCtx(r.Context()) {
+			if !sessionful && hashOK && clientDeduplicateFromCtx(r.Context()) {
 				s.deduplicator.Publish(reqHash, result, respBodyBytes)
 			}
 
 			if result.Cancel != nil {
 				defer result.Cancel()
 			}
+			copyOCQResponseHeaders(w, result.Resp)
 			defer result.Resp.Body.Close()
 			proxy.PipeResponse(w, result.Resp, true) // SSE headers already committed
 			s.log.Info("request completed",
@@ -381,6 +423,15 @@ func (s *Server) HandlePassThrough(w http.ResponseWriter, r *http.Request) {
 	)
 }
 
+func copyOCQResponseHeaders(w http.ResponseWriter, resp *http.Response) {
+	if resp == nil {
+		return
+	}
+	if v := resp.Header.Get("x-ocq-session"); v != "" {
+		w.Header().Set("x-ocq-session", v)
+	}
+}
+
 // writeAuditLog writes a single audit log entry. It is a no-op when auditLog is nil
 // or when respBody is nil (streaming responses are not captured).
 //
@@ -391,7 +442,7 @@ func (s *Server) writeAuditLog(client, id, model, path string, reqBody, respBody
 	// Do not audit streaming responses — the body is piped directly and not buffered.
 	skipAuditLog := respBody == nil && status == "success"
 	attrs := s.auditAttrs(client, id, model, path, reqBody, respBody, status, total, queueWait, upstream)
-	if s.tracer != nil {
+	if s.tracerResolver != nil && s.tracerResolver.TracerForClient(client) != nil {
 		s.emitPhoenixSpans(client, id, model, path, status, total, queueWait, upstream, upstreamName, reqBody, respBody, attrs)
 	}
 	s.persistRequestEvent(client, id, model, path, reqBody, respBody, status, total, queueWait, upstream, upstreamName, streaming, attrs)
@@ -402,7 +453,11 @@ func (s *Server) writeAuditLog(client, id, model, path string, reqBody, respBody
 }
 
 func (s *Server) emitPhoenixSpans(client, id, model, path, status string, total, queueWait, upstream time.Duration, upstreamName string, reqBody, respBody []byte, attrs []any) {
-	ctx, span := s.tracer.Start(context.Background(), "llama-line.request",
+	tr := s.tracerResolver.TracerForClient(client)
+	if tr == nil {
+		return
+	}
+	ctx, span := tr.Start(context.Background(), "llama-line.request",
 		trace.WithAttributes(
 			attribute.String("openinference.span.kind", "LLM"),
 			attribute.String("llm.model_name", model),
@@ -418,12 +473,12 @@ func (s *Server) emitPhoenixSpans(client, id, model, path, status string, total,
 	addMessageAttributes(span, reqBody, respBody)
 
 	if queueWait > 0 {
-		_, child := s.tracer.Start(ctx, "llm.queue_wait",
+		_, child := tr.Start(ctx, "llm.queue_wait",
 			trace.WithAttributes(attribute.String("openinference.span.kind", "LLM"), attribute.Int64("llm.queue_wait_ms", queueWait.Milliseconds())))
 		child.End()
 	}
 	if upstream > 0 {
-		_, child := s.tracer.Start(ctx, "llm.upstream_call",
+		_, child := tr.Start(ctx, "llm.upstream_call",
 			trace.WithAttributes(
 				attribute.String("openinference.span.kind", "LLM"),
 				attribute.String("llama_line.upstream", upstreamName),
@@ -434,7 +489,7 @@ func (s *Server) emitPhoenixSpans(client, id, model, path, status string, total,
 
 	toolNames, toolErrors := auditStringSlices(attrs)
 	for i, toolName := range toolNames {
-		_, toolSpan := s.tracer.Start(ctx, "tool.call",
+		_, toolSpan := tr.Start(ctx, "tool.call",
 			trace.WithAttributes(
 				attribute.String("openinference.span.kind", "TOOL"),
 				attribute.String("tool.name", toolName),

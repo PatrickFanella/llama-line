@@ -22,12 +22,31 @@ type adminHarness struct {
 	cleanup   func()
 }
 
+type brokerStatusItem struct {
+	ID string `json:"id"`
+}
+
+type brokerStatusUpstream struct {
+	Name       string             `json:"name"`
+	QueueDepth int                `json:"queue_depth"`
+	InFlightID string             `json:"in_flight_id"`
+	Items      []brokerStatusItem `json:"queue"`
+}
+
+type brokerStatusResponse struct {
+	Upstreams []brokerStatusUpstream `json:"upstreams"`
+}
+
 func newAdminHarness(t *testing.T, ollamaHandler http.HandlerFunc) adminHarness {
+	t.Helper()
+	return newAdminHarnessWithUpstreams(t, ollamaHandler, nil)
+}
+
+func newAdminHarnessWithUpstreams(t *testing.T, ollamaHandler http.HandlerFunc, upstreams []config.UpstreamConfig) adminHarness {
 	t.Helper()
 	fakeOllama := httptest.NewServer(ollamaHandler)
 	cfg := &config.Config{
 		ListenAddr:            "127.0.0.1:0",
-		OllamaURL:             fakeOllama.URL,
 		MaxQueueDepth:         5,
 		RequestTimeoutSecs:    30,
 		QueueWaitTimeoutSecs:  60,
@@ -36,10 +55,17 @@ func newAdminHarness(t *testing.T, ollamaHandler http.HandlerFunc) adminHarness 
 		AdminKey:              "admin-secret",
 		Keys:                  []config.APIKey{{Name: "test", Key: "secret"}},
 	}
+	if len(upstreams) == 0 {
+		cfg.OllamaURL = fakeOllama.URL
+	} else {
+		cfg.Upstreams = make([]config.UpstreamConfig, len(upstreams))
+		for i, u := range upstreams {
+			u.URL = fakeOllama.URL
+			cfg.Upstreams[i] = u
+		}
+	}
 	q := queue.New(cfg.MaxQueueDepth)
 	fwd := proxy.New(fakeOllama.URL, cfg.OllamaRetryMaxSecs, testLogger())
-	forwardFn := func(ctx context.Context, r *queue.Request) queue.Result { return fwd.Forward(ctx, r) }
-	dispatcher := queue.NewDispatcher(q, forwardFn, time.Duration(cfg.RequestTimeoutSecs)*time.Second, time.Duration(cfg.QueueWaitTimeoutSecs)*time.Second)
 	srv := server.New(cfg, q, fwd, testLogger())
 
 	mux := http.NewServeMux()
@@ -54,7 +80,7 @@ func newAdminHarness(t *testing.T, ollamaHandler http.HandlerFunc) adminHarness 
 	})))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go dispatcher.Run(ctx)
+	srv.StartDispatchers(ctx, time.Duration(cfg.RequestTimeoutSecs)*time.Second, time.Duration(cfg.QueueWaitTimeoutSecs)*time.Second)
 	httpSrv := httptest.NewServer(mux)
 
 	t.Cleanup(func() {
@@ -88,6 +114,24 @@ func decodeJSON(t *testing.T, body io.ReadCloser) map[string]any {
 		t.Fatalf("decode JSON: %v", err)
 	}
 	return m
+}
+
+func getBrokerStatus(t *testing.T, baseURL string) brokerStatusResponse {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, baseURL+"/broker/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out brokerStatusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode broker status: %v", err)
+	}
+	return out
 }
 
 func TestAdminAuth_MissingKey(t *testing.T) {
@@ -227,4 +271,279 @@ func TestAdminCancelInflight_None(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("status = %d, want 404", resp.StatusCode)
 	}
+}
+
+func TestAdminGetInflight_SecondaryUpstream(t *testing.T) {
+	block := make(chan struct{})
+	h := newAdminHarnessWithUpstreams(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+			return
+		}
+	}, []config.UpstreamConfig{
+		{Name: "primary", Models: nil},
+		{Name: "secondary", Models: []string{"secondary*"}},
+	})
+
+	go func() {
+		req := authedRequest(t, http.MethodPost, h.serverURL+"/api/generate", strings.NewReader(`{"model":"secondary-model"}`))
+		resp, _ := http.DefaultClient.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+	}()
+
+	var inflightID string
+	waitForCondition(t, 2*time.Second, func() bool {
+		status := getBrokerStatus(t, h.serverURL)
+		for _, up := range status.Upstreams {
+			if up.Name == "secondary" && up.InFlightID != "" {
+				inflightID = up.InFlightID
+				return true
+			}
+		}
+		return false
+	})
+
+	req := adminRequest(t, http.MethodGet, h.serverURL+"/admin/inflight", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	m := decodeJSON(t, resp.Body)
+	if m["in_flight"] != true {
+		t.Fatalf("in_flight = %v, want true", m["in_flight"])
+	}
+	if m["id"] != inflightID {
+		t.Fatalf("id = %v, want %s", m["id"], inflightID)
+	}
+
+	close(block)
+}
+
+func TestAdminDropRequest_SecondaryUpstream(t *testing.T) {
+	block := make(chan struct{})
+	h := newAdminHarnessWithUpstreams(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"response":"ok"}`))
+	}, []config.UpstreamConfig{
+		{Name: "primary", Models: nil},
+		{Name: "secondary", Models: []string{"secondary*"}},
+	})
+
+	inflightClient := &http.Client{}
+	queuedClient := &http.Client{}
+	go func() {
+		req := authedRequest(t, http.MethodPost, h.serverURL+"/api/generate", strings.NewReader(`{"model":"secondary-model"}`))
+		resp, _ := inflightClient.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+	}()
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		status := getBrokerStatus(t, h.serverURL)
+		for _, up := range status.Upstreams {
+			if up.Name == "secondary" {
+				return up.InFlightID != ""
+			}
+		}
+		return false
+	})
+
+	go func() {
+		req := authedRequest(t, http.MethodPost, h.serverURL+"/api/generate", strings.NewReader(`{"model":"secondary-model"}`))
+		resp, _ := queuedClient.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+	}()
+
+	var queuedID string
+	waitForCondition(t, 2*time.Second, func() bool {
+		status := getBrokerStatus(t, h.serverURL)
+		for _, up := range status.Upstreams {
+			if up.Name == "secondary" && up.QueueDepth == 1 && len(up.Items) == 1 {
+				queuedID = up.Items[0].ID
+				return true
+			}
+		}
+		return false
+	})
+
+	req := adminRequest(t, http.MethodDelete, h.serverURL+"/admin/queue/"+queuedID, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	status := getBrokerStatus(t, h.serverURL)
+	for _, up := range status.Upstreams {
+		if up.Name == "secondary" && up.QueueDepth != 0 {
+			t.Fatalf("secondary queue depth = %d, want 0", up.QueueDepth)
+		}
+	}
+
+	close(block)
+}
+
+func TestAdminDrainQueue_AllUpstreams(t *testing.T) {
+	blocks := map[string]chan struct{}{
+		"primary":   make(chan struct{}),
+		"secondary": make(chan struct{}),
+	}
+	h := newAdminHarnessWithUpstreams(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-blocks["primary"]:
+		case <-blocks["secondary"]:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"response":"ok"}`))
+	}, []config.UpstreamConfig{
+		{Name: "primary", Models: nil},
+		{Name: "secondary", Models: []string{"secondary*"}},
+	})
+
+	client := &http.Client{}
+	for _, model := range []string{"primary-model", "secondary-model"} {
+		go func(model string) {
+			req := authedRequest(t, http.MethodPost, h.serverURL+"/api/generate", strings.NewReader(`{"model":"`+model+`"}`))
+			resp, _ := client.Do(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+		}(model)
+	}
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		status := getBrokerStatus(t, h.serverURL)
+		seen := map[string]bool{}
+		for _, up := range status.Upstreams {
+			if up.InFlightID != "" {
+				seen[up.Name] = true
+			}
+		}
+		return seen["primary"] && seen["secondary"]
+	})
+
+	for _, model := range []string{"primary-model", "secondary-model"} {
+		go func(model string) {
+			req := authedRequest(t, http.MethodPost, h.serverURL+"/api/generate", strings.NewReader(`{"model":"`+model+`"}`))
+			resp, _ := client.Do(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+		}(model)
+	}
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		status := getBrokerStatus(t, h.serverURL)
+		total := 0
+		for _, up := range status.Upstreams {
+			total += up.QueueDepth
+		}
+		return total == 2
+	})
+
+	req := adminRequest(t, http.MethodDelete, h.serverURL+"/admin/queue", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	m := decodeJSON(t, resp.Body)
+	if m["dropped"] != float64(2) {
+		t.Fatalf("dropped = %v, want 2", m["dropped"])
+	}
+
+	status := getBrokerStatus(t, h.serverURL)
+	for _, up := range status.Upstreams {
+		if up.QueueDepth != 0 {
+			t.Fatalf("upstream %s queue depth = %d, want 0", up.Name, up.QueueDepth)
+		}
+	}
+
+	close(blocks["primary"])
+	close(blocks["secondary"])
+}
+
+func TestAdminCancelInflight_AllUpstreams(t *testing.T) {
+	blocks := map[string]chan struct{}{
+		"primary":   make(chan struct{}),
+		"secondary": make(chan struct{}),
+	}
+	h := newAdminHarnessWithUpstreams(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-blocks["primary"]:
+		case <-blocks["secondary"]:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"response":"ok"}`))
+	}, []config.UpstreamConfig{
+		{Name: "primary", Models: nil},
+		{Name: "secondary", Models: []string{"secondary*"}},
+	})
+
+	client := &http.Client{}
+	for _, model := range []string{"primary-model", "secondary-model"} {
+		go func(model string) {
+			req := authedRequest(t, http.MethodPost, h.serverURL+"/api/generate", strings.NewReader(`{"model":"`+model+`"}`))
+			resp, _ := client.Do(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+		}(model)
+	}
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		status := getBrokerStatus(t, h.serverURL)
+		seen := map[string]bool{}
+		for _, up := range status.Upstreams {
+			if up.InFlightID != "" {
+				seen[up.Name] = true
+			}
+		}
+		return seen["primary"] && seen["secondary"]
+	})
+
+	req := adminRequest(t, http.MethodPost, h.serverURL+"/admin/inflight/cancel", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		status := getBrokerStatus(t, h.serverURL)
+		for _, up := range status.Upstreams {
+			if up.InFlightID != "" {
+				return false
+			}
+		}
+		return true
+	})
+
+	close(blocks["primary"])
+	close(blocks["secondary"])
 }

@@ -43,7 +43,7 @@ create table if not exists broker.request_event (
   tool_errors text[] not null default '{}',
   raw_audit jsonb not null default '{}'::jsonb,
   search_tsv tsvector generated always as (
-    to_tsvector('simple', coalesce(client,'') || ' ' || coalesce(model,'') || ' ' || coalesce(path,'') || ' ' || coalesce(status,'') || ' ' || coalesce(request_body_text,'') || ' ' || coalesce(response_body_text,'') || ' ' || coalesce(request_body::text,'') || ' ' || coalesce(response_body::text,'') || ' ' || array_to_string(tool_names, ' ') || ' ' || array_to_string(tool_errors, ' '))
+    to_tsvector('simple', coalesce(client,'') || ' ' || coalesce(model,'') || ' ' || coalesce(path,'') || ' ' || coalesce(status,'') || ' ' || coalesce(request_body_text,'') || ' ' || coalesce(response_body_text,''))
   ) stored
 );
 

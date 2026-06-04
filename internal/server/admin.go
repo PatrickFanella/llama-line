@@ -104,11 +104,38 @@ type adminQueueResponse struct {
 }
 
 type adminInflightResponse struct {
-	ID        string    `json:"id,omitempty"`
-	Client    string    `json:"client,omitempty"`
-	Priority  int       `json:"priority,omitempty"`
-	StartedAt time.Time `json:"started_at,omitempty"`
-	InFlight  bool      `json:"in_flight"`
+	ID           string     `json:"id,omitempty"`
+	Client       string     `json:"client,omitempty"`
+	Priority     *int       `json:"priority,omitempty"`
+	EnqueuedAt   *time.Time `json:"enqueued_at,omitempty"`
+	StartedAt    *time.Time `json:"started_at,omitempty"`
+	JobSeconds   int        `json:"job_seconds,omitempty"`
+	TotalSeconds int        `json:"total_seconds,omitempty"`
+	InFlight     bool       `json:"in_flight"`
+}
+
+func (s *Server) findQueueEntryForRequestID(id string) (*upstreamEntry, bool) {
+	for i := range s.upstreamEntries {
+		e := &s.upstreamEntries[i]
+		snap := e.queue.Snapshot()
+		for _, it := range snap.Items {
+			if it.ID == id {
+				return e, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (s *Server) firstInflightEntry() (*upstreamEntry, queue.QueueSnapshot, bool) {
+	for i := range s.upstreamEntries {
+		e := &s.upstreamEntries[i]
+		snap := e.queue.Snapshot()
+		if snap.InFlightClient != "" {
+			return e, snap, true
+		}
+	}
+	return nil, queue.QueueSnapshot{}, false
 }
 
 // HandleAdminGetQueue returns the current queue state.
@@ -145,22 +172,23 @@ func (s *Server) HandleAdminDropRequest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Find the request before dropping so we can notify it.
-	snap := s.queue.Snapshot()
-	var found bool
-	for _, it := range snap.Items {
-		if it.ID == id {
-			found = true
-			break
-		}
-	}
+	entry, found := s.findQueueEntryForRequestID(id)
 	if !found {
 		writeError(w, http.StatusNotFound, "request not found (may be in-flight or already completed)", 0, 0)
 		return
 	}
 
-	s.queue.Drop(id)
-	s.log.Info("admin dropped queued request", "id", id)
+	if req := entry.queue.Drop(id); req != nil {
+		select {
+		case req.StatusCh <- queue.StatusUpdate{
+			RequestID: id,
+			Status:    "dropped_by_admin",
+			Message:   "queue item dropped by admin",
+		}:
+		default:
+		}
+	}
+	s.log.Info("admin dropped queued request", "id", id, "upstream", entry.cfg.Name)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "dropped", "id": id})
 }
@@ -168,31 +196,47 @@ func (s *Server) HandleAdminDropRequest(w http.ResponseWriter, r *http.Request) 
 // HandleAdminDrainQueue drops all queued requests.
 // DELETE /admin/queue
 func (s *Server) HandleAdminDrainQueue(w http.ResponseWriter, r *http.Request) {
-	dropped := s.queue.Drain()
-	// Notify each dropped request with a final SSE event.
-	for _, req := range dropped {
-		select {
-		case req.StatusCh <- queue.StatusUpdate{
-			RequestID: req.ID,
-			Status:    "dropped_by_admin",
-			Message:   "queue drained by admin",
-		}:
-		default:
+	total := 0
+	for i := range s.upstreamEntries {
+		e := &s.upstreamEntries[i]
+		dropped := e.queue.Drain()
+		for _, req := range dropped {
+			select {
+			case req.StatusCh <- queue.StatusUpdate{
+				RequestID: req.ID,
+				Status:    "dropped_by_admin",
+				Message:   "queue drained by admin",
+			}:
+			default:
+			}
 		}
+		if len(dropped) > 0 {
+			s.log.Info("admin drained upstream queue", "upstream", e.cfg.Name, "count", len(dropped))
+		}
+		total += len(dropped)
 	}
-	s.log.Info("admin drained queue", "count", len(dropped))
+	s.log.Info("admin drained queues", "count", total)
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"status": "drained", "dropped": len(dropped)})
+	json.NewEncoder(w).Encode(map[string]any{"status": "drained", "dropped": total})
 }
 
 // HandleAdminGetInflight returns the current in-flight request.
 // GET /admin/inflight
 func (s *Server) HandleAdminGetInflight(w http.ResponseWriter, r *http.Request) {
-	snap := s.queue.Snapshot()
-	resp := adminInflightResponse{InFlight: snap.InFlightClient != ""}
-	if snap.InFlightClient != "" {
+	_, snap, ok := s.firstInflightEntry()
+	resp := adminInflightResponse{InFlight: ok}
+	if ok {
 		resp.ID = snap.InFlightID
 		resp.Client = snap.InFlightClient
+		resp.Priority = &snap.InFlightPriority
+		if !snap.InFlightEnqueuedAt.IsZero() {
+			resp.EnqueuedAt = &snap.InFlightEnqueuedAt
+			resp.TotalSeconds = int(time.Since(snap.InFlightEnqueuedAt).Seconds())
+		}
+		if !snap.InFlightStartedAt.IsZero() {
+			resp.StartedAt = &snap.InFlightStartedAt
+			resp.JobSeconds = int(time.Since(snap.InFlightStartedAt).Seconds())
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
@@ -201,12 +245,20 @@ func (s *Server) HandleAdminGetInflight(w http.ResponseWriter, r *http.Request) 
 // HandleAdminCancelInflight cancels the current in-flight request.
 // POST /admin/inflight/cancel
 func (s *Server) HandleAdminCancelInflight(w http.ResponseWriter, r *http.Request) {
-	cancelled := s.queue.CancelInFlight()
-	if !cancelled {
+	count := 0
+	upstreams := make([]string, 0, len(s.upstreamEntries))
+	for i := range s.upstreamEntries {
+		e := &s.upstreamEntries[i]
+		if e.queue.CancelInFlight() {
+			count++
+			upstreams = append(upstreams, e.cfg.Name)
+		}
+	}
+	if count == 0 {
 		writeError(w, http.StatusNotFound, "no in-flight request", 0, 0)
 		return
 	}
-	s.log.Info("admin cancelled in-flight request")
+	s.log.Info("admin cancelled in-flight request", "count", count, "upstreams", upstreams)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "cancelled"})
 }

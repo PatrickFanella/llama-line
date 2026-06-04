@@ -45,7 +45,7 @@ type Server struct {
 	log              *slog.Logger
 	auditLog         *slog.Logger // nil if audit logging disabled
 	logBroadcaster   *logger.Broadcaster
-	tracer           trace.Tracer
+	tracerResolver   interface{ TracerForClient(string) trace.Tracer }
 	store            *persistence.Store
 	embedder         persistence.Embedder
 	connectedClients atomic.Int32
@@ -54,6 +54,12 @@ type Server struct {
 	deduplicator *dedup.Deduplicator
 	cacheMu      sync.Mutex
 	caches       map[string]*dedup.Cache // keyed by client name
+}
+
+func newForwarderForUpstream(u config.UpstreamConfig, retryMaxSecs int, log *slog.Logger) *proxy.Forwarder {
+	fwd := proxy.New(u.URL, retryMaxSecs, log)
+	fwd.SetOutboundAuth(u.Auth)
+	return fwd
 }
 
 // New creates a Server with a single upstream (legacy mode).
@@ -66,13 +72,14 @@ func New(cfg *config.Config, q *queue.Queue, f *proxy.Forwarder, log *slog.Logge
 			maxDepth = u.MaxQueueDepth
 		}
 		if i == 0 {
+			f.SetOutboundAuth(u.Auth)
 			// Reuse the provided queue and forwarder for upstream 0.
 			entries[i] = upstreamEntry{cfg: u, queue: q, forwarder: f}
 		} else {
 			entries[i] = upstreamEntry{
 				cfg:       u,
 				queue:     queue.New(maxDepth),
-				forwarder: proxy.New(u.URL, cfg.OllamaRetryMaxSecs, log),
+				forwarder: newForwarderForUpstream(u, cfg.OllamaRetryMaxSecs, log),
 			}
 		}
 	}
@@ -126,7 +133,16 @@ func (s *Server) SetEmbedder(embedder persistence.Embedder) {
 
 // SetTracer attaches an OTEL tracer to the server.
 func (s *Server) SetTracer(tracer trace.Tracer) {
-	s.tracer = tracer
+	s.tracerResolver = fixedTracerResolver{tracer: tracer}
+}
+
+type fixedTracerResolver struct{ tracer trace.Tracer }
+
+func (f fixedTracerResolver) TracerForClient(string) trace.Tracer { return f.tracer }
+
+// SetTracerResolver attaches a client-aware OTEL tracer resolver to the server.
+func (s *Server) SetTracerResolver(r interface{ TracerForClient(string) trace.Tracer }) {
+	s.tracerResolver = r
 }
 
 // UpstreamEntry returns the i-th upstream entry (for wiring metrics/alerters in main).

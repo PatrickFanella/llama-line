@@ -21,16 +21,26 @@ type APIKey struct {
 	CacheMaxEntries int    `yaml:"cache_max_entries"`
 }
 
+// UpstreamAuthConfig describes credentials llama-line adds when forwarding to an upstream.
+// Type may be empty/"none" for no auth or "bearer" for Authorization: Bearer <token>.
+// TokenEnv, when set, is resolved during config load and takes precedence over Token.
+type UpstreamAuthConfig struct {
+	Type     string `yaml:"type"`
+	Token    string `yaml:"token"`
+	TokenEnv string `yaml:"token_env"`
+}
+
 // UpstreamConfig describes one upstream ollama instance.
 // Models is a list of exact model names or glob patterns (e.g. "llama3*", "mistral:7b").
 // Requests whose model matches any pattern are routed to this upstream.
 // An upstream with an empty Models list is the fallback for unmatched models.
 // MaxQueueDepth overrides the global max_queue_depth for this upstream (0 = use global).
 type UpstreamConfig struct {
-	Name          string   `yaml:"name"`
-	URL           string   `yaml:"url"`
-	Models        []string `yaml:"models"`
-	MaxQueueDepth int      `yaml:"max_queue_depth"`
+	Name          string             `yaml:"name"`
+	URL           string             `yaml:"url"`
+	Models        []string           `yaml:"models"`
+	MaxQueueDepth int                `yaml:"max_queue_depth"`
+	Auth          UpstreamAuthConfig `yaml:"auth"`
 }
 
 // DatabaseConfig controls optional Postgres persistence.
@@ -58,6 +68,8 @@ type EmbeddingConfig struct {
 type PhoenixConfig struct {
 	Enabled      bool   `yaml:"enabled"`
 	OTLPEndpoint string `yaml:"otlp_endpoint"`
+	ProjectName  string `yaml:"project_name"`
+	ProjectMode  string `yaml:"project_mode"` // static | client
 }
 
 // Config holds all tuneable broker settings.

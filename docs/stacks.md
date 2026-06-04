@@ -85,13 +85,15 @@ cargo test --all
 
 ## Postgres
 
-This base includes an optional local Postgres compose profile:
+Local llama-line persistence uses pgvector:
 
 ```bash
 docker compose --profile db up -d postgres
+PGPASSWORD=line psql 'postgres://llama@127.0.0.1:5432/llama_line?sslmode=disable' -c 'select current_database(), current_user;'
 ```
 
-Derived templates should add migrations under `migrations/` or the stack-specific convention.
+The schema is created by llama-line when `database.run_migrations: true`.
+The named Docker volume is `llama-line-postgres-data`.
 
 ## Docker
 

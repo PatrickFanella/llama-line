@@ -55,16 +55,24 @@ func TestEmbeddingMigrationOwnsVectorExtension(t *testing.T) {
 	}
 }
 
-func TestRequestEventSearchIncludesBodyJSON(t *testing.T) {
+func TestRequestEventSearchUsesImmutableBodyText(t *testing.T) {
 	data, err := migrationFS.ReadFile("migrations/001_init_persistence.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
 	sql := strings.ToLower(string(data))
-	for _, want := range []string{"coalesce(request_body::text,'')", "coalesce(response_body::text,'')"} {
+	for _, want := range []string{"coalesce(request_body_text,'')", "coalesce(response_body_text,'')"} {
 		if !strings.Contains(sql, want) {
 			t.Fatalf("request search_tsv missing %q", want)
 		}
+	}
+	for _, bad := range []string{"request_body::text", "response_body::text"} {
+		if strings.Contains(sql, bad) {
+			t.Fatalf("request search_tsv must not use non-immutable jsonb cast %q", bad)
+		}
+	}
+	if strings.Contains(sql, "array_to_string") {
+		t.Fatal("request search_tsv must not use non-immutable array_to_string")
 	}
 }
 
@@ -76,13 +84,21 @@ func TestRequestEventSearchUpgradeMigration(t *testing.T) {
 	sql := strings.ToLower(string(data))
 	for _, want := range []string{
 		"drop column if exists search_tsv",
-		"coalesce(request_body::text,'')",
-		"coalesce(response_body::text,'')",
+		"coalesce(request_body_text,'')",
+		"coalesce(response_body_text,'')",
 		"create index if not exists request_event_search_idx",
 	} {
 		if !strings.Contains(sql, want) {
 			t.Fatalf("search upgrade migration missing %q", want)
 		}
+	}
+	for _, bad := range []string{"request_body::text", "response_body::text"} {
+		if strings.Contains(sql, bad) {
+			t.Fatalf("search upgrade migration must not use non-immutable jsonb cast %q", bad)
+		}
+	}
+	if strings.Contains(sql, "array_to_string") {
+		t.Fatal("search upgrade migration must not use non-immutable array_to_string")
 	}
 }
 

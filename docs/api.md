@@ -365,8 +365,8 @@ Exposed metrics:
 Configure `alert_webhook_url` and `alert_queue_full_threshold` in config to receive POST callbacks:
 
 ```json
-{"event":"queue_full","queue_depth":10,"max_depth":10}
-{"event":"ollama_unavailable","message":"connection refused"}
+{"event":"queue_full","message":"queue depth reached alert threshold","timestamp":"2026-05-25T04:12:03Z","detail":{"depth":180,"max_depth":200,"threshold":180}}
+{"event":"ollama_unavailable","message":"ollama is not reachable","timestamp":"2026-05-25T04:12:03Z"}
 ```
 
 ## Web UI

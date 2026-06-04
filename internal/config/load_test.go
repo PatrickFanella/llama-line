@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"git.subcult.tv/PatrickFanella/llama-line/internal/config"
@@ -222,5 +223,111 @@ phoenix:
 	_, err := config.Load(path)
 	if err == nil {
 		t.Fatal("expected error when phoenix enabled without otlp_endpoint")
+	}
+}
+
+func TestPhoenixProjectModeDefault(t *testing.T) {
+	path := writeTemp(t, `listen_addr: ":0"
+ollama_url: "http://127.0.0.1:11434"
+phoenix:
+  enabled: true
+  otlp_endpoint: "http://phoenix:6006/v1/traces"
+keys: []
+`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Phoenix.ProjectMode != "static" {
+		t.Fatalf("mode=%q", cfg.Phoenix.ProjectMode)
+	}
+	if cfg.Phoenix.ProjectName != "llama-line" {
+		t.Fatalf("project=%q", cfg.Phoenix.ProjectName)
+	}
+}
+
+func TestPhoenixProjectModeValidation(t *testing.T) {
+	path := writeTemp(t, `listen_addr: ":0"
+ollama_url: "http://127.0.0.1:11434"
+phoenix:
+  enabled: true
+  otlp_endpoint: "http://phoenix:6006/v1/traces"
+  project_mode: "bad"
+keys: []
+`)
+	_, err := config.Load(path)
+	if err == nil || !strings.Contains(err.Error(), "phoenix.project_mode") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestLoad_ParsesUpstreamAuth(t *testing.T) {
+	path := writeTemp(t, `
+listen_addr: "127.0.0.1:11434"
+upstreams:
+  - name: ocq-almaz
+    url: http://almaz:8088
+    models:
+      - "opencode*"
+    auth:
+      type: bearer
+      token: literal-token
+`)
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if got := cfg.Upstreams[0].Auth.Type; got != "bearer" {
+		t.Fatalf("auth type = %q, want bearer", got)
+	}
+	if got := cfg.Upstreams[0].Auth.Token; got != "literal-token" {
+		t.Fatalf("auth token = %q, want literal-token", got)
+	}
+}
+
+func TestLoad_ResolvesUpstreamAuthTokenEnv(t *testing.T) {
+	t.Setenv("OCQ_GATEWAY_KEY", "env-token")
+	path := writeTemp(t, `
+listen_addr: "127.0.0.1:11434"
+upstreams:
+  - name: ocq-almaz
+    url: http://almaz:8088
+    models:
+      - "opencode*"
+    auth:
+      type: bearer
+      token_env: OCQ_GATEWAY_KEY
+      token: literal-token
+`)
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if got := cfg.Upstreams[0].Auth.Token; got != "env-token" {
+		t.Fatalf("resolved auth token = %q, want env-token", got)
+	}
+	if got := cfg.Upstreams[0].Auth.TokenEnv; got != "OCQ_GATEWAY_KEY" {
+		t.Fatalf("token env = %q, want OCQ_GATEWAY_KEY", got)
+	}
+}
+
+func TestLoad_RejectsUnknownUpstreamAuthType(t *testing.T) {
+	path := writeTemp(t, `
+listen_addr: "127.0.0.1:11434"
+upstreams:
+  - name: bad
+    url: http://127.0.0.1:8088
+    auth:
+      type: digest
+      token: nope
+`)
+
+	_, err := config.Load(path)
+	if err == nil || !strings.Contains(err.Error(), "upstreams[0].auth.type") {
+		t.Fatalf("Load() error = %v, want auth type validation error", err)
 	}
 }

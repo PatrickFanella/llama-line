@@ -4,7 +4,7 @@ listen_addr: "0.0.0.0:11434"
 # URL of the upstream ollama instance
 ollama_url: "http://127.0.0.1:11435"
 
-# Maximum number of requests allowed in the queue (default: 20)
+# Default maximum number of queued requests per upstream (default: 20)
 max_queue_depth: 20
 
 # Seconds before an in-flight ollama request is cancelled (default: 300)
@@ -58,7 +58,8 @@ cache_max_entries: 200
 # An upstream with an empty models list is the catch-all fallback.
 # If upstreams is empty, ollama_url is used as the single fallback upstream.
 #
-# Example multi-upstream setup:
+# Example multi-upstream setup.
+# Replace the active `upstreams: []` below with this block to enable routing:
 # upstreams:
 #   - name: gpu-big
 #     url: http://127.0.0.1:11435
@@ -71,6 +72,16 @@ cache_max_entries: 200
 #     models:
 #       - "llama3:8b"
 #       - "phi3*"
+#   - name: ocq-almaz
+#     url: http://almaz:8088
+#     models:
+#       - "opencode*"
+#     auth:
+#       type: bearer
+#       token_env: OCQ_GATEWAY_KEY
+#     # llama-line client Authorization is not forwarded upstream.
+#     # OCQ owns OpenCode sessions for opencode* traffic.
+#     # Use ocq_session_id to continue an existing OCQ session.
 #   - name: fallback
 #     url: http://127.0.0.1:11437
 #     # no models — catches everything else
@@ -79,7 +90,9 @@ upstreams: []
 # Phoenix observability — disabled by default.
 phoenix:
   enabled: false
-  otlp_endpoint: "http://localhost:6006/v1/traces"
+  otlp_endpoint: "http://phoenix:6006/v1/traces"
+  project_name: "llama-line"
+  project_mode: "static"
 
 # Postgres persistence — disabled by default.
 database:

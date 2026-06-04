@@ -17,7 +17,7 @@ var (
 )
 
 // StatusUpdate is an SSE payload sent to a waiting client.
-// Status is always one of "queued" or "ollama_unavailable".
+// Status is always one of "queued", "ollama_unavailable", or "dropped_by_admin".
 // When Status is "ollama_unavailable", Message carries the human-readable detail.
 // RequestID allows clients to correlate events to a specific in-flight request.
 type StatusUpdate struct {
@@ -61,11 +61,14 @@ type Request struct {
 
 // QueueSnapshot is a point-in-time view of queue state.
 type QueueSnapshot struct {
-	Depth          int
-	MaxDepth       int
-	InFlightClient string // empty if none
-	InFlightID     string // empty if none
-	Items          []QueueItem
+	Depth              int
+	MaxDepth           int
+	InFlightClient     string // empty if none
+	InFlightID         string // empty if none
+	InFlightPriority   int
+	InFlightEnqueuedAt time.Time
+	InFlightStartedAt  time.Time
+	Items              []QueueItem
 }
 
 // QueueItem is a single entry in a QueueSnapshot.
@@ -176,15 +179,16 @@ func (q *Queue) Dequeue(ctx context.Context) *Request {
 }
 
 // Drop removes the request with the given ID from the queue (not in-flight).
-func (q *Queue) Drop(id string) {
+// It returns the dropped request, or nil if not found.
+func (q *Queue) Drop(id string) *Request {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for i, r := range q.items {
 		if r.ID == id {
-			heap.Remove(&q.items, i)
-			return
+			return heap.Remove(&q.items, i).(*Request)
 		}
 	}
+	return nil
 }
 
 // Complete clears the in-flight request.
@@ -261,6 +265,9 @@ func (q *Queue) Snapshot() QueueSnapshot {
 	if q.inFlight != nil {
 		s.InFlightClient = q.inFlight.ClientName
 		s.InFlightID = q.inFlight.ID
+		s.InFlightPriority = q.inFlight.Priority
+		s.InFlightEnqueuedAt = q.inFlight.EnqueuedAt
+		s.InFlightStartedAt = q.inFlight.StartedAt
 	}
 	return s
 }

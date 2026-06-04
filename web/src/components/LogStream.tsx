@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { LogRecord, LogLevel, AuditEntry } from '@/lib/api/types'
 import { subscribeLogs, subscribeAudit } from '@/lib/api/streams'
 import { getRecentLogs, getRecentAudit } from '@/lib/api/endpoints'
+import { ApiError } from '@/lib/api/client'
 import { Button } from '@/components/ui/Button'
 import { Input, Select } from '@/components/ui/Input'
 import { Badge } from '@/components/ui/Badge'
@@ -48,6 +49,8 @@ interface Props {
   showFullMessagesToggle?: boolean
   /** Initial state of the full-message toggle. Default: false. */
   defaultShowFullMessages?: boolean
+  /** For filtered views, keep matching full-message audit rows even when their msg differs. */
+  includeFullMessagesWhenFiltered?: boolean
   /** Visible height; default flexible. */
   className?: string
 }
@@ -60,6 +63,7 @@ export function LogStream({
   compact = false,
   showFullMessagesToggle = true,
   defaultShowFullMessages = false,
+  includeFullMessagesWhenFiltered = false,
   className,
 }: Props) {
   const [records, setRecords] = useState<LogRecord[]>([])
@@ -69,6 +73,7 @@ export function LogStream({
   const [paused, setPaused] = useState(false)
   const [autoscroll, setAutoscroll] = useState(true)
   const [showFullMessages, setShowFullMessages] = useState(defaultShowFullMessages)
+  const [error, setError] = useState<string | null>(null)
   const pausedRef = useRef(paused)
   pausedRef.current = paused
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -77,8 +82,8 @@ export function LogStream({
   useEffect(() => {
     let cancelled = false
     getRecentLogs(initialCount)
-      .then(res => { if (!cancelled) setRecords(res.entries) })
-      .catch(() => {})
+      .then(res => { if (!cancelled) { setRecords(res.entries); setError(null) } })
+      .catch(err => { if (!cancelled) setError(logErrorMessage(err, 'logs')) })
     return () => { cancelled = true }
   }, [initialCount])
 
@@ -86,6 +91,7 @@ export function LogStream({
   useEffect(() => {
     const s = subscribeLogs({
       onMessage: (rec) => {
+        setError(null)
         if (pausedRef.current) return
         setRecords(prev => {
           const next = prev.concat(rec)
@@ -93,6 +99,7 @@ export function LogStream({
           return next
         })
       },
+      onError: () => setError('Log stream disconnected. Check admin key, then refresh.'),
     })
     return () => s.close()
   }, [maxEntries])
@@ -108,10 +115,12 @@ export function LogStream({
       .then(res => {
         if (cancelled) return
         setFullMessageRecords(res.entries.map(fullMessageToLog))
+        setError(null)
       })
-      .catch(() => {})
+      .catch(err => { if (!cancelled) setError(logErrorMessage(err, 'audit log')) })
     const s = subscribeAudit({
       onMessage: (e) => {
+        setError(null)
         if (pausedRef.current) return
         setFullMessageRecords(prev => {
           const next = prev.concat(fullMessageToLog(e))
@@ -119,6 +128,7 @@ export function LogStream({
           return next
         })
       },
+      onError: () => setError('Audit stream disconnected. Check admin key, then refresh.'),
     })
     return () => { cancelled = true; s.close() }
   }, [showFullMessages, initialCount, maxEntries])
@@ -143,7 +153,8 @@ export function LogStream({
   const filterLower = filter.toLowerCase()
   const visible = merged.filter(r => {
     if (LEVEL_ORDER[r.level] < minLevel) return false
-    if (filterFn && !filterFn(r)) return false
+    const isFullMessage = r.fields?._fullMessage === true
+    if (filterFn && !filterFn(r) && !(showFullMessages && includeFullMessagesWhenFiltered && isFullMessage)) return false
     if (!filterLower) return true
     if (r.msg.toLowerCase().includes(filterLower)) return true
     if (r.raw.toLowerCase().includes(filterLower)) return true
@@ -189,6 +200,11 @@ export function LogStream({
           {showFullMessages && <span className="ml-1">({fullMessageRecords.length} full)</span>}
         </span>
       </div>
+      {error && (
+        <div className="rounded-[var(--radius-sm)] border border-[var(--color-error)]/50 bg-[var(--color-error)]/10 p-2 text-xs text-[var(--color-error)]">
+          {error}
+        </div>
+      )}
       <div
         ref={scrollRef}
         className="flex-1 min-h-[200px] overflow-y-auto font-mono text-xs rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-bg)] p-2"
@@ -201,6 +217,14 @@ export function LogStream({
       </div>
     </div>
   )
+}
+
+function logErrorMessage(err: unknown, label: string): string {
+  if (err instanceof ApiError && err.isAuth) {
+    return `Cannot load ${label}: admin key missing or invalid. Enter admin key in the header and save.`
+  }
+  if (err instanceof ApiError) return `Cannot load ${label}: HTTP ${err.status}.`
+  return `Cannot load ${label}.`
 }
 
 function LogRow({ rec, showFullMessages }: { rec: LogRecord; showFullMessages: boolean }) {

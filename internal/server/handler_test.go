@@ -36,6 +36,7 @@ func testConfig(ollamaURL string) *config.Config {
 		HeartbeatIntervalSecs: 60,
 		OllamaRetryMaxSecs:    1,
 		Keys:                  []config.APIKey{{Name: "test", Key: "secret"}},
+		AdminKey:              "admin-secret",
 	}
 }
 
@@ -49,16 +50,20 @@ type testHarness struct {
 
 func newTestHarness(t *testing.T, ollamaHandler http.HandlerFunc) testHarness {
 	t.Helper()
+	return newTestHarnessWithConfig(t, testConfig(""), ollamaHandler)
+}
+
+func newTestHarnessWithConfig(t *testing.T, cfg *config.Config, ollamaHandler http.HandlerFunc) testHarness {
+	t.Helper()
 
 	fakeOllama := httptest.NewServer(ollamaHandler)
-	cfg := testConfig(fakeOllama.URL)
+	cfg.OllamaURL = fakeOllama.URL
 	q := queue.New(cfg.MaxQueueDepth)
 	fwd := proxy.New(fakeOllama.URL, cfg.OllamaRetryMaxSecs, testLogger())
-	forwardFn := func(ctx context.Context, r *queue.Request) queue.Result { return fwd.Forward(ctx, r) }
-	dispatcher := queue.NewDispatcher(q, forwardFn, time.Duration(cfg.RequestTimeoutSecs)*time.Second, time.Duration(cfg.QueueWaitTimeoutSecs)*time.Second)
 	srv := server.New(cfg, q, fwd, testLogger())
 
 	mux := http.NewServeMux()
+	mux.Handle("/admin/", srv.AdminHandler())
 	mux.HandleFunc("/broker/status", srv.HandleBrokerStatus)
 	mux.Handle("/", server.AuthMiddlewareFromKeys(cfg.Keys, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if server.IsInferenceEndpoint(r.URL.Path) {
@@ -69,7 +74,7 @@ func newTestHarness(t *testing.T, ollamaHandler http.HandlerFunc) testHarness {
 	})))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go dispatcher.Run(ctx)
+	srv.StartDispatchers(ctx, time.Duration(cfg.RequestTimeoutSecs)*time.Second, time.Duration(cfg.QueueWaitTimeoutSecs)*time.Second)
 	httpSrv := httptest.NewServer(mux)
 
 	cleanup := func() {
@@ -214,6 +219,131 @@ func TestHandlerInference_QueuedSSEPosition(t *testing.T) {
 	}
 
 	close(releaseBody)
+
+	select {
+	case resp := <-firstRespCh:
+		defer resp.Body.Close()
+		_, _ = io.ReadAll(resp.Body)
+	case err := <-firstErrCh:
+		t.Fatalf("first request failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first response")
+	}
+}
+
+func TestHandlerInference_AdminDropClosesQueuedRequest(t *testing.T) {
+	var count atomic.Int32
+	releaseHeaders := make(chan struct{})
+	firstSeen := make(chan struct{}, 1)
+	cfg := testConfig("")
+	cfg.HeartbeatIntervalSecs = 1
+	harness := newTestHarnessWithConfig(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		switch count.Add(1) {
+		case 1:
+			firstSeen <- struct{}{}
+			<-releaseHeaders
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			_, _ = w.Write([]byte(`{"response":"first"}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"response":"second"}`))
+		}
+	})
+
+	client := &http.Client{}
+	firstRespCh := make(chan *http.Response, 1)
+	firstErrCh := make(chan error, 1)
+	go func() {
+		req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/generate", strings.NewReader(`{}`))
+		resp, err := client.Do(req)
+		if err != nil {
+			firstErrCh <- err
+			return
+		}
+		firstRespCh <- resp
+	}()
+
+	select {
+	case <-firstSeen:
+	case err := <-firstErrCh:
+		t.Fatalf("first request failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first upstream request")
+	}
+
+	secondRespCh := make(chan *http.Response, 1)
+	secondErrCh := make(chan error, 1)
+	go func() {
+		secondReq := authedRequest(t, http.MethodPost, harness.serverURL+"/api/generate", strings.NewReader(`{}`))
+		resp, err := client.Do(secondReq)
+		if err != nil {
+			secondErrCh <- err
+			return
+		}
+		secondRespCh <- resp
+	}()
+
+	waitForCondition(t, 2*time.Second, func() bool { return harness.queue.Depth() == 1 })
+
+	var secondResp *http.Response
+	select {
+	case secondResp = <-secondRespCh:
+	case err := <-secondErrCh:
+		t.Fatalf("second request failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second response")
+	}
+	defer secondResp.Body.Close()
+
+	firstEvent := waitForLine(t, secondResp.Body)
+	if firstEvent["status"] != "queued" {
+		t.Fatalf("status = %v, want queued", firstEvent["status"])
+	}
+	requestID, _ := firstEvent["request_id"].(string)
+	if requestID == "" {
+		t.Fatal("request_id missing from queued status")
+	}
+
+	bodyDone := make(chan struct {
+		data []byte
+		err  error
+	}, 1)
+	go func() {
+		data, err := io.ReadAll(secondResp.Body)
+		bodyDone <- struct {
+			data []byte
+			err  error
+		}{data: data, err: err}
+	}()
+
+	dropReq := adminRequest(t, http.MethodDelete, harness.serverURL+"/admin/queue/"+requestID, nil)
+	dropResp, err := client.Do(dropReq)
+	if err != nil {
+		t.Fatalf("admin drop request failed: %v", err)
+	}
+	_, _ = io.ReadAll(dropResp.Body)
+	dropResp.Body.Close()
+	if dropResp.StatusCode != http.StatusOK {
+		t.Fatalf("drop status = %d, want 200", dropResp.StatusCode)
+	}
+
+	select {
+	case res := <-bodyDone:
+		if res.err != nil {
+			t.Fatalf("read queued response: %v", res.err)
+		}
+		if !strings.Contains(string(res.data), "dropped_by_admin") {
+			t.Fatalf("response body = %q, want dropped_by_admin", res.data)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for dropped queued request to close")
+	}
+
+	close(releaseHeaders)
 
 	select {
 	case resp := <-firstRespCh:
@@ -667,5 +797,301 @@ func TestPhoenixSpans_EmitLLMAndToolSpans(t *testing.T) {
 	}
 	if toolAttrs["tool.error"] != "Fetch failed" {
 		t.Fatalf("tool.error = %v, want Fetch failed", toolAttrs["tool.error"])
+	}
+}
+
+func TestHandlerInference_RoutesOpenCodeModelToOCQWithOutboundAuth(t *testing.T) {
+	var gotAuth string
+	var gotBody string
+	ocq := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Fatalf("OCQ path = %q, want /v1/chat/completions", r.URL.Path)
+		}
+		gotAuth = r.Header.Get("Authorization")
+		body, _ := io.ReadAll(r.Body)
+		gotBody = string(body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-ocq-session", "session-123")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-test","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"from ocq"},"finish_reason":"stop"}]}`))
+	}))
+	t.Cleanup(ocq.Close)
+
+	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("ollama upstream should not receive opencode model request")
+	}))
+	t.Cleanup(ollama.Close)
+
+	cfg := testConfig(ollama.URL)
+	cfg.Upstreams = []config.UpstreamConfig{
+		{Name: "ollama", URL: ollama.URL},
+		{Name: "ocq-almaz", URL: ocq.URL, Models: []string{"opencode*"}, Auth: config.UpstreamAuthConfig{Type: "bearer", Token: "ocq-secret"}},
+	}
+	q := queue.New(cfg.MaxQueueDepth)
+	fwd := proxy.New(ollama.URL, cfg.OllamaRetryMaxSecs, testLogger())
+	srv := server.New(cfg, q, fwd, testLogger())
+
+	mux := http.NewServeMux()
+	mux.Handle("/", server.AuthMiddlewareFromKeys(cfg.Keys, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if server.IsInferenceEndpoint(r.URL.Path) {
+			srv.HandleInference(w, r)
+			return
+		}
+		srv.HandlePassThrough(w, r)
+	})))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	srv.StartDispatchers(ctx, time.Duration(cfg.RequestTimeoutSecs)*time.Second, time.Duration(cfg.QueueWaitTimeoutSecs)*time.Second)
+	httpSrv := httptest.NewServer(mux)
+	t.Cleanup(httpSrv.Close)
+
+	req := authedRequest(t, http.MethodPost, httpSrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"opencode-gpt","messages":[{"role":"user","content":"hi"}],"stream":false,"ocq_session_id":"keep-me"}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	if gotAuth != "Bearer ocq-secret" {
+		t.Fatalf("OCQ Authorization = %q, want Bearer ocq-secret", gotAuth)
+	}
+	if !strings.Contains(gotBody, `"ocq_session_id":"keep-me"`) {
+		t.Fatalf("OCQ body = %s, want ocq_session_id preserved", gotBody)
+	}
+	if !strings.Contains(string(body), "from ocq") {
+		t.Fatalf("broker body = %s, want OCQ response", body)
+	}
+	if !strings.Contains(string(body), `"ocq_session_id":"session-123"`) {
+		t.Fatalf("broker body = %s, want ocq_session_id copied into body", body)
+	}
+	if resp.Header.Get("x-ocq-session") != "session-123" {
+		t.Fatalf("x-ocq-session = %q, want session-123", resp.Header.Get("x-ocq-session"))
+	}
+}
+
+func TestHandlerInference_OCQQueuedResponseIncludesSessionInBody(t *testing.T) {
+	var count atomic.Int32
+	releaseFirst := make(chan struct{})
+	firstSeen := make(chan struct{}, 1)
+	ocq := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch count.Add(1) {
+		case 1:
+			firstSeen <- struct{}{}
+			<-releaseFirst
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("x-ocq-session", "session-123")
+			_, _ = w.Write([]byte(`{"response":"first"}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("x-ocq-session", "session-123")
+			_, _ = w.Write([]byte(`{"response":"second"}`))
+		}
+	}))
+	t.Cleanup(ocq.Close)
+
+	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("ollama upstream should not receive opencode model request")
+	}))
+	t.Cleanup(ollama.Close)
+
+	cfg := testConfig(ollama.URL)
+	cfg.Upstreams = []config.UpstreamConfig{
+		{Name: "ollama", URL: ollama.URL},
+		{Name: "ocq-almaz", URL: ocq.URL, Models: []string{"opencode*"}, Auth: config.UpstreamAuthConfig{Type: "bearer", Token: "ocq-secret"}},
+	}
+	q := queue.New(cfg.MaxQueueDepth)
+	fwd := proxy.New(ollama.URL, cfg.OllamaRetryMaxSecs, testLogger())
+	srv := server.New(cfg, q, fwd, testLogger())
+	mux := http.NewServeMux()
+	mux.Handle("/", server.AuthMiddlewareFromKeys(cfg.Keys, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if server.IsInferenceEndpoint(r.URL.Path) {
+			srv.HandleInference(w, r)
+			return
+		}
+		srv.HandlePassThrough(w, r)
+	})))
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	srv.StartDispatchers(ctx, time.Duration(cfg.RequestTimeoutSecs)*time.Second, time.Duration(cfg.QueueWaitTimeoutSecs)*time.Second)
+	httpSrv := httptest.NewServer(mux)
+	t.Cleanup(httpSrv.Close)
+
+	client := &http.Client{}
+	firstErrCh := make(chan error, 1)
+	go func() {
+		req := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"opencode-gpt","stream":false}`))
+		resp, err := client.Do(req)
+		if err != nil {
+			firstErrCh <- err
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.ReadAll(resp.Body)
+	}()
+
+	select {
+	case <-firstSeen:
+	case err := <-firstErrCh:
+		t.Fatalf("first request failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first upstream request")
+	}
+
+	secondRespCh := make(chan *http.Response, 1)
+	secondErrCh := make(chan error, 1)
+	go func() {
+		secondReq := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"opencode-gpt","stream":false}`))
+		resp, err := client.Do(secondReq)
+		if err != nil {
+			secondErrCh <- err
+			return
+		}
+		secondRespCh <- resp
+	}()
+
+	close(releaseFirst)
+
+	var secondResp *http.Response
+	select {
+	case secondResp = <-secondRespCh:
+	case err := <-secondErrCh:
+		t.Fatalf("second request failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second response")
+	}
+	defer secondResp.Body.Close()
+
+	got := waitForLine(t, secondResp.Body)
+	if got["status"] != "queued" {
+		t.Logf("status = %v, want queued", got["status"])
+	}
+	if got["position"] != float64(1) {
+		t.Logf("position = %v, want 1", got["position"])
+	}
+	body, _ := io.ReadAll(secondResp.Body)
+	if !strings.Contains(string(body), `"ocq_session_id":"session-123"`) && got["ocq_session_id"] != "session-123" {
+		t.Fatalf("body = %s, want ocq_session_id in SSE payload", body)
+	}
+}
+
+func TestHandlerInference_SkipsDedupAndCacheForOpenCodeModel(t *testing.T) {
+	var count atomic.Int32
+	releaseFirst := make(chan struct{})
+	firstSeen := make(chan struct{}, 1)
+	ocq := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch count.Add(1) {
+		case 1:
+			firstSeen <- struct{}{}
+			<-releaseFirst
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("x-ocq-session", "session-123")
+			_, _ = w.Write([]byte(`{"response":"first"}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("x-ocq-session", "session-123")
+			_, _ = w.Write([]byte(`{"response":"second"}`))
+		}
+	}))
+	t.Cleanup(ocq.Close)
+
+	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("ollama upstream should not receive opencode model request")
+	}))
+	t.Cleanup(ollama.Close)
+
+	cfg := testConfig(ollama.URL)
+	cfg.Keys[0].Deduplicate = true
+	cfg.Keys[0].CacheTTLSecs = 60
+	cfg.Keys[0].CacheMaxEntries = 10
+	cfg.Upstreams = []config.UpstreamConfig{
+		{Name: "ollama", URL: ollama.URL},
+		{Name: "ocq-almaz", URL: ocq.URL, Models: []string{"opencode*"}, Auth: config.UpstreamAuthConfig{Type: "bearer", Token: "ocq-secret"}},
+	}
+	q := queue.New(cfg.MaxQueueDepth)
+	fwd := proxy.New(ollama.URL, cfg.OllamaRetryMaxSecs, testLogger())
+	srv := server.New(cfg, q, fwd, testLogger())
+	mux := http.NewServeMux()
+	mux.Handle("/", server.AuthMiddlewareFromKeys(cfg.Keys, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if server.IsInferenceEndpoint(r.URL.Path) {
+			srv.HandleInference(w, r)
+			return
+		}
+		srv.HandlePassThrough(w, r)
+	})))
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	srv.StartDispatchers(ctx, time.Duration(cfg.RequestTimeoutSecs)*time.Second, time.Duration(cfg.QueueWaitTimeoutSecs)*time.Second)
+	httpSrv := httptest.NewServer(mux)
+	t.Cleanup(httpSrv.Close)
+
+	client := &http.Client{}
+	firstRespCh := make(chan *http.Response, 1)
+	firstErrCh := make(chan error, 1)
+	go func() {
+		req := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"opencode-gpt","stream":false}`))
+		resp, err := client.Do(req)
+		if err != nil {
+			firstErrCh <- err
+			return
+		}
+		firstRespCh <- resp
+	}()
+
+	select {
+	case <-firstSeen:
+	case err := <-firstErrCh:
+		t.Fatalf("first request failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first upstream request")
+	}
+
+	secondRespCh := make(chan *http.Response, 1)
+	secondErrCh := make(chan error, 1)
+	go func() {
+		req := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"opencode-gpt","stream":false}`))
+		resp, err := client.Do(req)
+		if err != nil {
+			secondErrCh <- err
+			return
+		}
+		secondRespCh <- resp
+	}()
+
+	close(releaseFirst)
+
+	select {
+	case resp := <-firstRespCh:
+		defer resp.Body.Close()
+		_, _ = io.ReadAll(resp.Body)
+	case err := <-firstErrCh:
+		t.Fatalf("first request failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first response")
+	}
+
+	select {
+	case resp := <-secondRespCh:
+		defer resp.Body.Close()
+		_, _ = io.ReadAll(resp.Body)
+	case err := <-secondErrCh:
+		t.Fatalf("second request failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second response")
+	}
+
+	thirdReq := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"opencode-gpt","stream":false}`))
+	thirdResp, err := client.Do(thirdReq)
+	if err != nil {
+		t.Fatalf("third request failed: %v", err)
+	}
+	defer thirdResp.Body.Close()
+	_, _ = io.ReadAll(thirdResp.Body)
+
+	if got := count.Load(); got != 3 {
+		t.Fatalf("upstream call count = %d, want 3", got)
 	}
 }

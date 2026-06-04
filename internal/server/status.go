@@ -7,22 +7,28 @@ import (
 )
 
 type brokerStatusQueueItem struct {
-	ID         string    `json:"id"`
-	Client     string    `json:"client"`
-	Priority   int       `json:"priority"`
-	Position   int       `json:"position"`
-	EnqueuedAt time.Time `json:"enqueued_at"`
+	ID          string    `json:"id"`
+	Client      string    `json:"client"`
+	Priority    int       `json:"priority"`
+	Position    int       `json:"position"`
+	EnqueuedAt  time.Time `json:"enqueued_at"`
+	WaitSeconds int       `json:"wait_seconds"`
 }
 
 type brokerStatusUpstream struct {
-	Name           string                  `json:"name"`
-	URL            string                  `json:"url"`
-	Models         []string                `json:"models,omitempty"`
-	QueueDepth     int                     `json:"queue_depth"`
-	MaxDepth       int                     `json:"max_depth"`
-	InFlightClient string                  `json:"in_flight_client,omitempty"`
-	InFlightID     string                  `json:"in_flight_id,omitempty"`
-	Queue          []brokerStatusQueueItem `json:"queue"`
+	Name                 string                  `json:"name"`
+	URL                  string                  `json:"url"`
+	Models               []string                `json:"models,omitempty"`
+	QueueDepth           int                     `json:"queue_depth"`
+	MaxDepth             int                     `json:"max_depth"`
+	InFlightClient       string                  `json:"in_flight_client,omitempty"`
+	InFlightID           string                  `json:"in_flight_id,omitempty"`
+	InFlightPriority     int                     `json:"in_flight_priority,omitempty"`
+	InFlightEnqueuedAt   time.Time               `json:"in_flight_enqueued_at,omitempty"`
+	InFlightStartedAt    time.Time               `json:"in_flight_started_at,omitempty"`
+	InFlightJobSeconds   int                     `json:"in_flight_job_seconds,omitempty"`
+	InFlightTotalSeconds int                     `json:"in_flight_total_seconds,omitempty"`
+	Queue                []brokerStatusQueueItem `json:"queue"`
 }
 
 type brokerStatusResponse struct {
@@ -54,28 +60,43 @@ func (s *Server) HandleBrokerStatus(w http.ResponseWriter, r *http.Request) {
 	totalMax := 0
 	var primaryInFlightClient, primaryInFlightID string
 	var primaryItems []brokerStatusQueueItem
+	now := time.Now()
 
 	for i, e := range s.upstreamEntries {
 		snap := e.queue.Snapshot()
 		items := make([]brokerStatusQueueItem, len(snap.Items))
 		for j, it := range snap.Items {
 			items[j] = brokerStatusQueueItem{
-				ID:         it.ID,
-				Client:     it.ClientName,
-				Priority:   it.Priority,
-				Position:   it.Position,
-				EnqueuedAt: it.EnqueuedAt,
+				ID:          it.ID,
+				Client:      it.ClientName,
+				Priority:    it.Priority,
+				Position:    it.Position,
+				EnqueuedAt:  it.EnqueuedAt,
+				WaitSeconds: int(now.Sub(it.EnqueuedAt).Seconds()),
 			}
 		}
+		jobSeconds := 0
+		if !snap.InFlightStartedAt.IsZero() {
+			jobSeconds = int(now.Sub(snap.InFlightStartedAt).Seconds())
+		}
+		totalSeconds := 0
+		if !snap.InFlightEnqueuedAt.IsZero() {
+			totalSeconds = int(now.Sub(snap.InFlightEnqueuedAt).Seconds())
+		}
 		upstreams = append(upstreams, brokerStatusUpstream{
-			Name:           e.cfg.Name,
-			URL:            e.cfg.URL,
-			Models:         e.cfg.Models,
-			QueueDepth:     snap.Depth,
-			MaxDepth:       snap.MaxDepth,
-			InFlightClient: snap.InFlightClient,
-			InFlightID:     snap.InFlightID,
-			Queue:          items,
+			Name:                 e.cfg.Name,
+			URL:                  e.cfg.URL,
+			Models:               e.cfg.Models,
+			QueueDepth:           snap.Depth,
+			MaxDepth:             snap.MaxDepth,
+			InFlightClient:       snap.InFlightClient,
+			InFlightID:           snap.InFlightID,
+			InFlightPriority:     snap.InFlightPriority,
+			InFlightEnqueuedAt:   snap.InFlightEnqueuedAt,
+			InFlightStartedAt:    snap.InFlightStartedAt,
+			InFlightJobSeconds:   jobSeconds,
+			InFlightTotalSeconds: totalSeconds,
+			Queue:                items,
 		})
 		totalDepth += snap.Depth
 		totalMax += snap.MaxDepth
