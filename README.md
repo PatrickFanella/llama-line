@@ -64,7 +64,7 @@ All other routes are proxied immediately without queuing.
 
 ### OCQ upstream on almaz
 
-llama-line can route `opencode*` models to OCQ on almaz as a normal upstream.
+llama-line can route OpenCode provider-prefixed models to OCQ on almaz as a normal upstream.
 Client `Authorization` is used only by llama-line; it is not forwarded upstream.
 Configure a per-upstream bearer token and send it to OCQ:
 
@@ -73,7 +73,8 @@ upstreams:
   - name: ocq-almaz
     url: http://almaz:8088
     models:
-      - "opencode*"
+      - "openai/gpt-*"
+      - "github-copilot/*"
     auth:
       type: bearer
       token_env: OCQ_GATEWAY_KEY
@@ -82,7 +83,7 @@ upstreams:
 OCQ owns OpenCode sessions for this path. Example request:
 
 ```json
-{"model":"opencode-gpt","messages":[{"role":"user","content":"hi"}],"stream":false,"ocq_session_id":"keep-me"}
+{"model":"openai/gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":false,"ocq_session_id":"keep-me"}
 ```
 
 If OCQ returns `x-ocq-session`, llama-line copies it to the response header when possible.
@@ -224,7 +225,8 @@ upstreams:
   - name: ocq-almaz
     url: http://almaz:8088
     models:
-      - "opencode*"
+      - "openai/gpt-*"
+      - "github-copilot/*"
     auth:
       type: bearer
       token_env: OCQ_GATEWAY_KEY

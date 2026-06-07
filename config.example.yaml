@@ -75,12 +75,13 @@ cache_max_entries: 200
 #   - name: ocq-almaz
 #     url: http://almaz:8088
 #     models:
-#       - "opencode*"
+#       - "openai/gpt-*"
+#       - "github-copilot/*"
 #     auth:
 #       type: bearer
 #       token_env: OCQ_GATEWAY_KEY
 #     # llama-line client Authorization is not forwarded upstream.
-#     # OCQ owns OpenCode sessions for opencode* traffic.
+#     # OCQ owns OpenCode sessions for provider-prefixed OpenCode traffic.
 #     # Use ocq_session_id to continue an existing OCQ session.
 #   - name: fallback
 #     url: http://127.0.0.1:11437

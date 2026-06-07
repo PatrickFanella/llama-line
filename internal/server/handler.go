@@ -68,6 +68,17 @@ func isOCQSessionRequest(model, upstreamName string) bool {
 	return strings.HasPrefix(model, "opencode") || strings.Contains(upstreamName, "ocq")
 }
 
+func rewriteOCQRequestPath(r *http.Request) *http.Request {
+	if r == nil || r.URL == nil || r.URL.Path != "/api/chat" {
+		return r
+	}
+	clone := r.Clone(r.Context())
+	urlClone := *r.URL
+	urlClone.Path = "/v1/chat/completions"
+	clone.URL = &urlClone
+	return clone
+}
+
 func injectOCQSession(bodyBytes []byte, sessionID string) []byte {
 	if sessionID == "" || len(bodyBytes) == 0 {
 		return bodyBytes
@@ -223,6 +234,9 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 		ResponseCh: make(chan queue.Result, 1),
 		StatusCh:   make(chan queue.StatusUpdate, 8),
 		HTTPReq:    r,
+	}
+	if sessionful {
+		req.HTTPReq = rewriteOCQRequestPath(r)
 	}
 
 	if err := entry.queue.Enqueue(req); err != nil {

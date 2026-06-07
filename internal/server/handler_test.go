@@ -800,7 +800,7 @@ func TestPhoenixSpans_EmitLLMAndToolSpans(t *testing.T) {
 	}
 }
 
-func TestHandlerInference_RoutesOpenCodeModelToOCQWithOutboundAuth(t *testing.T) {
+func TestHandlerInference_RoutesProviderPrefixedOpenCodeModelToOCQWithOutboundAuth(t *testing.T) {
 	var gotAuth string
 	var gotBody string
 	ocq := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -824,7 +824,7 @@ func TestHandlerInference_RoutesOpenCodeModelToOCQWithOutboundAuth(t *testing.T)
 	cfg := testConfig(ollama.URL)
 	cfg.Upstreams = []config.UpstreamConfig{
 		{Name: "ollama", URL: ollama.URL},
-		{Name: "ocq-almaz", URL: ocq.URL, Models: []string{"opencode*"}, Auth: config.UpstreamAuthConfig{Type: "bearer", Token: "ocq-secret"}},
+		{Name: "ocq-almaz", URL: ocq.URL, Models: []string{"openai/gpt-*", "github-copilot/*"}, Auth: config.UpstreamAuthConfig{Type: "bearer", Token: "ocq-secret"}},
 	}
 	q := queue.New(cfg.MaxQueueDepth)
 	fwd := proxy.New(ollama.URL, cfg.OllamaRetryMaxSecs, testLogger())
@@ -845,7 +845,7 @@ func TestHandlerInference_RoutesOpenCodeModelToOCQWithOutboundAuth(t *testing.T)
 	httpSrv := httptest.NewServer(mux)
 	t.Cleanup(httpSrv.Close)
 
-	req := authedRequest(t, http.MethodPost, httpSrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"opencode-gpt","messages":[{"role":"user","content":"hi"}],"stream":false,"ocq_session_id":"keep-me"}`))
+	req := authedRequest(t, http.MethodPost, httpSrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"openai/gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":false,"ocq_session_id":"keep-me"}`))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
@@ -870,6 +870,63 @@ func TestHandlerInference_RoutesOpenCodeModelToOCQWithOutboundAuth(t *testing.T)
 	}
 	if resp.Header.Get("x-ocq-session") != "session-123" {
 		t.Fatalf("x-ocq-session = %q, want session-123", resp.Header.Get("x-ocq-session"))
+	}
+}
+
+func TestHandlerInference_RewritesProviderPrefixedAPIChatToOCQChatCompletions(t *testing.T) {
+	var gotPath string
+	ocq := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-test","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"from ocq"},"finish_reason":"stop"}]}`))
+	}))
+	t.Cleanup(ocq.Close)
+
+	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("ollama upstream should not receive provider-prefixed opencode request")
+	}))
+	t.Cleanup(ollama.Close)
+
+	cfg := testConfig(ollama.URL)
+	cfg.Upstreams = []config.UpstreamConfig{
+		{Name: "ollama", URL: ollama.URL},
+		{Name: "ocq-almaz", URL: ocq.URL, Models: []string{"openai/gpt-*", "github-copilot/*"}},
+	}
+	q := queue.New(cfg.MaxQueueDepth)
+	fwd := proxy.New(ollama.URL, cfg.OllamaRetryMaxSecs, testLogger())
+	srv := server.New(cfg, q, fwd, testLogger())
+
+	mux := http.NewServeMux()
+	mux.Handle("/", server.AuthMiddlewareFromKeys(cfg.Keys, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if server.IsInferenceEndpoint(r.URL.Path) {
+			srv.HandleInference(w, r)
+			return
+		}
+		srv.HandlePassThrough(w, r)
+	})))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	srv.StartDispatchers(ctx, time.Duration(cfg.RequestTimeoutSecs)*time.Second, time.Duration(cfg.QueueWaitTimeoutSecs)*time.Second)
+	httpSrv := httptest.NewServer(mux)
+	t.Cleanup(httpSrv.Close)
+
+	req := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/chat", strings.NewReader(`{"model":"openai/gpt-5.5","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	if gotPath != "/v1/chat/completions" {
+		t.Fatalf("OCQ path = %q, want /v1/chat/completions", gotPath)
+	}
+	if !strings.Contains(string(body), "from ocq") {
+		t.Fatalf("broker body = %s, want OCQ response", body)
 	}
 }
 
@@ -901,7 +958,7 @@ func TestHandlerInference_OCQQueuedResponseIncludesSessionInBody(t *testing.T) {
 	cfg := testConfig(ollama.URL)
 	cfg.Upstreams = []config.UpstreamConfig{
 		{Name: "ollama", URL: ollama.URL},
-		{Name: "ocq-almaz", URL: ocq.URL, Models: []string{"opencode*"}, Auth: config.UpstreamAuthConfig{Type: "bearer", Token: "ocq-secret"}},
+		{Name: "ocq-almaz", URL: ocq.URL, Models: []string{"openai/gpt-*", "github-copilot/*"}, Auth: config.UpstreamAuthConfig{Type: "bearer", Token: "ocq-secret"}},
 	}
 	q := queue.New(cfg.MaxQueueDepth)
 	fwd := proxy.New(ollama.URL, cfg.OllamaRetryMaxSecs, testLogger())
@@ -923,7 +980,7 @@ func TestHandlerInference_OCQQueuedResponseIncludesSessionInBody(t *testing.T) {
 	client := &http.Client{}
 	firstErrCh := make(chan error, 1)
 	go func() {
-		req := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"opencode-gpt","stream":false}`))
+		req := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"openai/gpt-5.4-mini","stream":false}`))
 		resp, err := client.Do(req)
 		if err != nil {
 			firstErrCh <- err
@@ -944,7 +1001,7 @@ func TestHandlerInference_OCQQueuedResponseIncludesSessionInBody(t *testing.T) {
 	secondRespCh := make(chan *http.Response, 1)
 	secondErrCh := make(chan error, 1)
 	go func() {
-		secondReq := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"opencode-gpt","stream":false}`))
+		secondReq := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"openai/gpt-5.4-mini","stream":false}`))
 		resp, err := client.Do(secondReq)
 		if err != nil {
 			secondErrCh <- err
@@ -1009,7 +1066,7 @@ func TestHandlerInference_SkipsDedupAndCacheForOpenCodeModel(t *testing.T) {
 	cfg.Keys[0].CacheMaxEntries = 10
 	cfg.Upstreams = []config.UpstreamConfig{
 		{Name: "ollama", URL: ollama.URL},
-		{Name: "ocq-almaz", URL: ocq.URL, Models: []string{"opencode*"}, Auth: config.UpstreamAuthConfig{Type: "bearer", Token: "ocq-secret"}},
+		{Name: "ocq-almaz", URL: ocq.URL, Models: []string{"openai/gpt-*", "github-copilot/*"}, Auth: config.UpstreamAuthConfig{Type: "bearer", Token: "ocq-secret"}},
 	}
 	q := queue.New(cfg.MaxQueueDepth)
 	fwd := proxy.New(ollama.URL, cfg.OllamaRetryMaxSecs, testLogger())
@@ -1032,7 +1089,7 @@ func TestHandlerInference_SkipsDedupAndCacheForOpenCodeModel(t *testing.T) {
 	firstRespCh := make(chan *http.Response, 1)
 	firstErrCh := make(chan error, 1)
 	go func() {
-		req := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"opencode-gpt","stream":false}`))
+		req := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"openai/gpt-5.4-mini","stream":false}`))
 		resp, err := client.Do(req)
 		if err != nil {
 			firstErrCh <- err
@@ -1052,7 +1109,7 @@ func TestHandlerInference_SkipsDedupAndCacheForOpenCodeModel(t *testing.T) {
 	secondRespCh := make(chan *http.Response, 1)
 	secondErrCh := make(chan error, 1)
 	go func() {
-		req := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"opencode-gpt","stream":false}`))
+		req := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"openai/gpt-5.4-mini","stream":false}`))
 		resp, err := client.Do(req)
 		if err != nil {
 			secondErrCh <- err
@@ -1083,7 +1140,7 @@ func TestHandlerInference_SkipsDedupAndCacheForOpenCodeModel(t *testing.T) {
 		t.Fatal("timed out waiting for second response")
 	}
 
-	thirdReq := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"opencode-gpt","stream":false}`))
+	thirdReq := authedRequest(t, http.MethodPost, httpSrv.URL+"/api/generate", strings.NewReader(`{"model":"openai/gpt-5.4-mini","stream":false}`))
 	thirdResp, err := client.Do(thirdReq)
 	if err != nil {
 		t.Fatalf("third request failed: %v", err)

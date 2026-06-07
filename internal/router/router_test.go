@@ -39,6 +39,22 @@ func TestResolve_Glob(t *testing.T) {
 	}
 }
 
+func TestResolve_ProviderPrefixedOpenCodeModels(t *testing.T) {
+	r := New([]config.UpstreamConfig{
+		{Name: "ollama"},
+		{Name: "ocq", Models: []string{"openai/gpt-*", "github-copilot/*"}},
+	})
+	if got := r.Resolve("openai/gpt-5.4-mini"); got != 1 {
+		t.Fatalf("want 1 got %d", got)
+	}
+	if got := r.Resolve("github-copilot/gpt-4.1"); got != 1 {
+		t.Fatalf("want 1 got %d", got)
+	}
+	if got := r.Resolve("opencode-gpt"); got != 0 {
+		t.Fatalf("want 0 (fallback) got %d", got)
+	}
+}
+
 func TestResolve_CaseInsensitive(t *testing.T) {
 	r := New([]config.UpstreamConfig{
 		{Models: []string{"Llama3*"}},
