@@ -29,6 +29,16 @@ type upstreamEntry struct {
 	queue      *queue.Queue
 	dispatcher *queue.Dispatcher
 	forwarder  *proxy.Forwarder
+	healthMu   sync.RWMutex
+	health     upstreamHealthState
+}
+
+type upstreamHealthState struct {
+	Healthy             *bool
+	LastProbeAt         time.Time
+	LastProbeMS         int64
+	LastProbeError      string
+	ConsecutiveFailures int
 }
 
 // Server wires together config, queue, forwarder, and HTTP routing.
@@ -158,6 +168,35 @@ func (s *Server) StartDispatchers(ctx context.Context, requestTimeout, queueWait
 	}
 }
 
+// StartHealthProbes starts a background health probe loop for each upstream.
+func (s *Server) StartHealthProbes(ctx context.Context, interval, timeout time.Duration) {
+	if interval <= 0 || timeout <= 0 || len(s.upstreamEntries) == 0 {
+		return
+	}
+	for i := range s.upstreamEntries {
+		e := &s.upstreamEntries[i]
+		go func(entry *upstreamEntry) {
+			probe := func() {
+				probeCtx, cancel := context.WithTimeout(ctx, timeout)
+				defer cancel()
+				entry.setHealth(entry.forwarder.HealthCheck(probeCtx, entry.cfg.HealthPath))
+			}
+
+			probe()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					probe()
+				}
+			}
+		}(e)
+	}
+}
+
 // SetDispatcherMetrics attaches metrics to all per-upstream dispatchers.
 // Must be called after StartDispatchers.
 func (s *Server) SetDispatcherMetrics(m *metrics.Metrics) {
@@ -180,6 +219,32 @@ func (s *Server) SetForwarderAlerter(a *metrics.Alerter) {
 	for i := range s.upstreamEntries {
 		s.upstreamEntries[i].forwarder.SetAlerter(a)
 	}
+}
+
+func (e *upstreamEntry) setHealth(result proxy.HealthCheckResult) {
+	healthy := result.Healthy
+	e.healthMu.Lock()
+	defer e.healthMu.Unlock()
+	e.health.LastProbeAt = result.CheckedAt
+	e.health.LastProbeMS = result.Duration.Milliseconds()
+	e.health.LastProbeError = result.Error
+	e.health.Healthy = &healthy
+	if result.Healthy {
+		e.health.ConsecutiveFailures = 0
+		return
+	}
+	e.health.ConsecutiveFailures++
+}
+
+func (e *upstreamEntry) healthSnapshot() upstreamHealthState {
+	e.healthMu.RLock()
+	defer e.healthMu.RUnlock()
+	snap := e.health
+	if snap.Healthy != nil {
+		healthy := *snap.Healthy
+		snap.Healthy = &healthy
+	}
+	return snap
 }
 
 // primaryEntry returns the primary (index 0) upstream entry.

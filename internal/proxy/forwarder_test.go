@@ -182,3 +182,175 @@ func TestForward_ClientDeadlineBeforeUpstreamHeaders_DoesNotAlertOllamaUnavailab
 	default:
 	}
 }
+
+func TestForwarderHealthCheck_HealthyOn2xx(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/version" {
+			t.Fatalf("path = %q, want /api/version", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"version":"0.0.0-test"}`))
+	}))
+	defer upstream.Close()
+
+	fwd := proxy.New(upstream.URL, 1, testLogger())
+	result := fwd.HealthCheck(context.Background(), "/api/version")
+	if !result.Healthy {
+		t.Fatalf("Healthy = false, error = %q", result.Error)
+	}
+	if result.Duration <= 0 {
+		t.Fatalf("Duration = %s, want > 0", result.Duration)
+	}
+}
+
+func TestForwarderHealthCheck_UnhealthyOn5xx(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`broken`))
+	}))
+	defer upstream.Close()
+
+	fwd := proxy.New(upstream.URL, 1, testLogger())
+	result := fwd.HealthCheck(context.Background(), "/api/version")
+	if result.Healthy {
+		t.Fatal("Healthy = true, want false")
+	}
+	if !strings.Contains(result.Error, "status 500") {
+		t.Fatalf("Error = %q, want status 500", result.Error)
+	}
+}
+
+func TestForwarderHealthCheck_ContextDeadlineExceeded(t *testing.T) {
+	started := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	fwd := proxy.New(upstream.URL, 1, testLogger())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+
+	done := make(chan proxy.HealthCheckResult, 1)
+	go func() {
+		done <- fwd.HealthCheck(ctx, "/api/version")
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for health check to start")
+	}
+
+	result := <-done
+	if result.Healthy {
+		t.Fatal("Healthy = true, want false")
+	}
+	if !strings.Contains(result.Error, "context deadline exceeded") {
+		t.Fatalf("Error = %q, want context deadline exceeded", result.Error)
+	}
+}
+
+func TestForwarderHealthCheck_ContextCanceled(t *testing.T) {
+	started := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	fwd := proxy.New(upstream.URL, 1, testLogger())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan proxy.HealthCheckResult, 1)
+	go func() {
+		done <- fwd.HealthCheck(ctx, "/api/version")
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for health check to start")
+	}
+	cancel()
+
+	result := <-done
+	if result.Healthy {
+		t.Fatal("Healthy = true, want false")
+	}
+	if !strings.Contains(result.Error, "context canceled") {
+		t.Fatalf("Error = %q, want context canceled", result.Error)
+	}
+}
+
+func TestForwarderHealthCheck_UsesDefaultPath(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/version" {
+			t.Fatalf("path = %q, want /api/version", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	fwd := proxy.New(upstream.URL, 1, testLogger())
+	result := fwd.HealthCheck(context.Background(), "")
+	if !result.Healthy {
+		t.Fatalf("Healthy = false, error = %q", result.Error)
+	}
+}
+
+func TestForwarderHealthCheck_TrimsWhitespace(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			t.Fatalf("path = %q, want /healthz", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	fwd := proxy.New(upstream.URL, 1, testLogger())
+	result := fwd.HealthCheck(context.Background(), "  /healthz  ")
+	if !result.Healthy {
+		t.Fatalf("Healthy = false, error = %q", result.Error)
+	}
+}
+
+func TestForwarderHealthCheck_PreservesQuery(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			t.Fatalf("path = %q, want /healthz", r.URL.Path)
+		}
+		if r.URL.RawQuery != "ready=1" {
+			t.Fatalf("query = %q, want ready=1", r.URL.RawQuery)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	fwd := proxy.New(upstream.URL, 1, testLogger())
+	result := fwd.HealthCheck(context.Background(), "/healthz?ready=1")
+	if !result.Healthy {
+		t.Fatalf("Healthy = false, error = %q", result.Error)
+	}
+}
+
+func TestForwarderHealthCheck_InvalidPathReturnsError(t *testing.T) {
+	fwd := proxy.New("http://127.0.0.1:1", 1, testLogger())
+	result := fwd.HealthCheck(context.Background(), " /bad%zz ")
+	if result.Healthy {
+		t.Fatal("Healthy = true, want false")
+	}
+	if !strings.Contains(result.Error, "parse health path") {
+		t.Fatalf("Error = %q, want parse health path", result.Error)
+	}
+}

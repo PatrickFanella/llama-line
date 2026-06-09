@@ -146,6 +146,11 @@ func main() {
 
 	// Start one dispatcher goroutine per upstream.
 	srv.StartDispatchers(ctx, requestTimeout, queueWaitTimeout)
+	srv.StartHealthProbes(
+		ctx,
+		time.Duration(cfg.UpstreamHealthProbeIntervalSecs)*time.Second,
+		time.Duration(cfg.UpstreamHealthProbeTimeoutSecs)*time.Second,
+	)
 
 	if err := srv.ListenAndServe(ctx); err != nil {
 		log.Error("server error", "err", err)

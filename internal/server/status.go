@@ -19,6 +19,11 @@ type brokerStatusUpstream struct {
 	Name                 string                  `json:"name"`
 	URL                  string                  `json:"url"`
 	Models               []string                `json:"models,omitempty"`
+	Healthy              *bool                   `json:"healthy,omitempty"`
+	LastProbeAt          string                  `json:"last_probe_at,omitempty"`
+	LastProbeMS          *int64                  `json:"last_probe_ms,omitempty"`
+	LastProbeError       *string                 `json:"last_probe_error,omitempty"`
+	ConsecutiveFailures  *int                    `json:"consecutive_failures,omitempty"`
 	QueueDepth           int                     `json:"queue_depth"`
 	MaxDepth             int                     `json:"max_depth"`
 	InFlightClient       string                  `json:"in_flight_client,omitempty"`
@@ -62,8 +67,10 @@ func (s *Server) HandleBrokerStatus(w http.ResponseWriter, r *http.Request) {
 	var primaryItems []brokerStatusQueueItem
 	now := time.Now()
 
-	for i, e := range s.upstreamEntries {
+	for i := range s.upstreamEntries {
+		e := &s.upstreamEntries[i]
 		snap := e.queue.Snapshot()
+		health := e.healthSnapshot()
 		items := make([]brokerStatusQueueItem, len(snap.Items))
 		for j, it := range snap.Items {
 			items[j] = brokerStatusQueueItem{
@@ -98,6 +105,16 @@ func (s *Server) HandleBrokerStatus(w http.ResponseWriter, r *http.Request) {
 			InFlightTotalSeconds: totalSeconds,
 			Queue:                items,
 		})
+		if health.Healthy != nil {
+			lastProbeMS := health.LastProbeMS
+			lastProbeError := health.LastProbeError
+			consecutiveFailures := health.ConsecutiveFailures
+			upstreams[len(upstreams)-1].Healthy = health.Healthy
+			upstreams[len(upstreams)-1].LastProbeAt = formatProbeTime(health.LastProbeAt)
+			upstreams[len(upstreams)-1].LastProbeMS = &lastProbeMS
+			upstreams[len(upstreams)-1].LastProbeError = &lastProbeError
+			upstreams[len(upstreams)-1].ConsecutiveFailures = &consecutiveFailures
+		}
 		totalDepth += snap.Depth
 		totalMax += snap.MaxDepth
 		if i == 0 {
@@ -120,6 +137,13 @@ func (s *Server) HandleBrokerStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Ollama-Broker", "true")
 	json.NewEncoder(w).Encode(resp)
+}
+
+func formatProbeTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 // cacheStats returns per-client cache statistics.

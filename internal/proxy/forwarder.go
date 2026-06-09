@@ -38,6 +38,14 @@ type Forwarder struct {
 	outboundAuth config.UpstreamAuthConfig
 }
 
+// HealthCheckResult is the cached-safe result of probing an upstream.
+type HealthCheckResult struct {
+	Healthy   bool
+	CheckedAt time.Time
+	Duration  time.Duration
+	Error     string
+}
+
 // New creates a Forwarder targeting ollamaURL.
 func New(ollamaURL string, maxRetrySecs int, log *slog.Logger) *Forwarder {
 	return &Forwarder{
@@ -143,6 +151,48 @@ func (f *Forwarder) Forward(ctx context.Context, r *queue.Request) queue.Result 
 			backoff = maxBackoff
 		}
 	}
+}
+
+// HealthCheck probes the upstream with a lightweight GET request.
+func (f *Forwarder) HealthCheck(ctx context.Context, healthPath string) HealthCheckResult {
+	checkedAt := time.Now()
+	healthPath = strings.TrimSpace(healthPath)
+	if healthPath == "" {
+		healthPath = "/api/version"
+	}
+	if !strings.HasPrefix(healthPath, "/") {
+		healthPath = "/" + healthPath
+	}
+
+	parsedPath, err := url.ParseRequestURI(healthPath)
+	if err != nil {
+		return HealthCheckResult{CheckedAt: checkedAt, Error: fmt.Sprintf("parse health path: %v", err)}
+	}
+
+	target, err := buildTargetURL(f.OllamaURL, parsedPath)
+	if err != nil {
+		return HealthCheckResult{CheckedAt: checkedAt, Error: fmt.Sprintf("build URL: %v", err)}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return HealthCheckResult{CheckedAt: checkedAt, Error: fmt.Sprintf("build request: %v", err)}
+	}
+	f.applyOutboundAuth(req)
+
+	start := time.Now()
+	resp, err := f.client.Do(req)
+	duration := time.Since(start)
+	if err != nil {
+		return HealthCheckResult{CheckedAt: checkedAt, Duration: duration, Error: err.Error()}
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return HealthCheckResult{CheckedAt: checkedAt, Duration: duration, Error: fmt.Sprintf("status %d", resp.StatusCode)}
+	}
+	return HealthCheckResult{Healthy: true, CheckedAt: checkedAt, Duration: duration}
 }
 
 func isContextError(err error) bool {

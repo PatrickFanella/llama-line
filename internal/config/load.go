@@ -92,6 +92,16 @@ func ApplyEnv(cfg *Config) {
 			cfg.OllamaRetryMaxSecs = n
 		}
 	}
+	if v := os.Getenv("LLAMA_LINE_UPSTREAM_HEALTH_PROBE_INTERVAL_SECS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.UpstreamHealthProbeIntervalSecs = n
+		}
+	}
+	if v := os.Getenv("LLAMA_LINE_UPSTREAM_HEALTH_PROBE_TIMEOUT_SECS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.UpstreamHealthProbeTimeoutSecs = n
+		}
+	}
 	if v := os.Getenv("LLAMA_LINE_LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v
 	}
@@ -120,6 +130,12 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.OllamaRetryMaxSecs == 0 {
 		cfg.OllamaRetryMaxSecs = 60
+	}
+	if cfg.UpstreamHealthProbeIntervalSecs == 0 {
+		cfg.UpstreamHealthProbeIntervalSecs = 15
+	}
+	if cfg.UpstreamHealthProbeTimeoutSecs == 0 {
+		cfg.UpstreamHealthProbeTimeoutSecs = 2
 	}
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = "info"

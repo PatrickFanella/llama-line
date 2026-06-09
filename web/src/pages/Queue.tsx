@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
 import { Table, THead, TBody, TR, TH, TD } from '@/components/ui/Table'
 import { LogStream } from '@/components/LogStream'
-import { formatElapsedSeconds, formatTimestamp } from '@/lib/utils'
+import { formatDuration, formatElapsedSeconds, formatRelative, formatTimestamp } from '@/lib/utils'
 import type { LogRecord, UpstreamStatus } from '@/lib/api/types'
 
 const QUEUE_EVENT_MSGS = new Set([
@@ -89,15 +89,18 @@ function UpstreamQueueCard({ upstream, onDrop }: { upstream: UpstreamStatus; onD
   const full = upstream.max_depth > 0 && upstream.queue_depth >= upstream.max_depth
   return (
     <Card className="overflow-hidden">
-      <CardHeader>
-        <div className="flex items-center gap-2 flex-wrap">
-          <CardTitle>{upstream.name}</CardTitle>
-          <Badge variant={full ? 'warn' : 'info'}>queued {upstream.queue_depth}/{upstream.max_depth || '∞'}</Badge>
-          {upstream.healthy !== undefined && (
-            <Badge variant={upstream.healthy ? 'success' : 'error'}>{upstream.healthy ? 'up' : 'down'}</Badge>
-          )}
+      <CardHeader className="items-start">
+        <div className="flex w-full flex-col gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <CardTitle>{upstream.name}</CardTitle>
+            <Badge variant={full ? 'warn' : 'info'}>queued {upstream.queue_depth}/{upstream.max_depth || '∞'}</Badge>
+            {upstream.healthy === undefined
+              ? <Badge variant="neutral">unknown</Badge>
+              : <Badge variant={upstream.healthy ? 'success' : 'error'}>{upstream.healthy ? 'up' : 'down'}</Badge>}
+          </div>
+          <span className="font-mono text-xs text-[var(--color-muted)]">{upstream.url}</span>
+          <ProbeMeta upstream={upstream} />
         </div>
-        <span className="font-mono text-xs text-[var(--color-muted)]">{upstream.url}</span>
       </CardHeader>
       <CardContent className="space-y-3">
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -152,6 +155,27 @@ function UpstreamQueueCard({ upstream, onDrop }: { upstream: UpstreamStatus; onD
         </div>
       </CardContent>
     </Card>
+  )
+}
+
+function ProbeMeta({ upstream }: { upstream: UpstreamStatus }) {
+  const hasProbeInfo = upstream.last_probe_at || upstream.last_probe_ms !== undefined || upstream.last_probe_error
+
+  if (!hasProbeInfo) {
+    return <span className="text-xs text-[var(--color-muted)]">not probed yet</span>
+  }
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-muted)]">
+      <span>fresh {formatRelative(upstream.last_probe_at)}</span>
+      <span>latency {formatDuration(upstream.last_probe_ms)}</span>
+      {upstream.last_probe_error && (
+        <div className="flex items-center gap-2 min-w-0">
+          <Badge variant="error" title={upstream.last_probe_error}>probe failed</Badge>
+          <span className="truncate text-[var(--color-error)]" title={upstream.last_probe_error}>{upstream.last_probe_error}</span>
+        </div>
+      )}
+    </div>
   )
 }
 

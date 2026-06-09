@@ -154,7 +154,12 @@ Examples: `GET /api/tags`, `GET /api/version`, `POST /api/pull`, `POST /api/dele
       "max_depth": 10,
       "in_flight_client": "my-app",
       "in_flight_id": "f4d7b7...",
-      "queue": [...]
+      "queue": [...],
+      "healthy": true,
+      "last_probe_at": "2026-06-08T12:00:00Z",
+      "last_probe_ms": 12,
+      "last_probe_error": "",
+      "consecutive_failures": 0
     }
   ],
   "cache_stats": [
@@ -162,6 +167,8 @@ Examples: `GET /api/tags`, `GET /api/version`, `POST /api/pull`, `POST /api/dele
   ]
 }
 ```
+
+`healthy` is omitted until the first background probe completes. When an upstream probe fails, `healthy` is `false`, `last_probe_error` contains the latest failure summary, and `consecutive_failures` increments until a successful probe resets it to `0`.
 
 ## Admin API
 

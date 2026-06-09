@@ -36,11 +36,13 @@ type UpstreamAuthConfig struct {
 // An upstream with an empty Models list is the fallback for unmatched models.
 // MaxQueueDepth overrides the global max_queue_depth for this upstream (0 = use global).
 type UpstreamConfig struct {
-	Name          string             `yaml:"name"`
-	URL           string             `yaml:"url"`
-	Models        []string           `yaml:"models"`
-	MaxQueueDepth int                `yaml:"max_queue_depth"`
-	Auth          UpstreamAuthConfig `yaml:"auth"`
+	Name          string   `yaml:"name"`
+	URL           string   `yaml:"url"`
+	Models        []string `yaml:"models"`
+	MaxQueueDepth int      `yaml:"max_queue_depth"`
+	// HealthPath overrides the default /api/version probe path for this upstream.
+	HealthPath string             `yaml:"health_path"`
+	Auth       UpstreamAuthConfig `yaml:"auth"`
 }
 
 // DatabaseConfig controls optional Postgres persistence.
@@ -74,15 +76,17 @@ type PhoenixConfig struct {
 
 // Config holds all tuneable broker settings.
 type Config struct {
-	ListenAddr            string `yaml:"listen_addr"`
-	OllamaURL             string `yaml:"ollama_url"` // legacy single-upstream field
-	MaxQueueDepth         int    `yaml:"max_queue_depth"`
-	RequestTimeoutSecs    int    `yaml:"request_timeout_secs"`
-	QueueWaitTimeoutSecs  int    `yaml:"queue_wait_timeout_secs"`
-	HeartbeatIntervalSecs int    `yaml:"heartbeat_interval_secs"`
-	OllamaRetryMaxSecs    int    `yaml:"ollama_retry_max_secs"`
-	LogLevel              string `yaml:"log_level"`
-	AdminKey              string `yaml:"admin_key"`
+	ListenAddr                      string `yaml:"listen_addr"`
+	OllamaURL                       string `yaml:"ollama_url"` // legacy single-upstream field
+	MaxQueueDepth                   int    `yaml:"max_queue_depth"`
+	RequestTimeoutSecs              int    `yaml:"request_timeout_secs"`
+	QueueWaitTimeoutSecs            int    `yaml:"queue_wait_timeout_secs"`
+	HeartbeatIntervalSecs           int    `yaml:"heartbeat_interval_secs"`
+	OllamaRetryMaxSecs              int    `yaml:"ollama_retry_max_secs"`
+	UpstreamHealthProbeIntervalSecs int    `yaml:"upstream_health_probe_interval_secs"`
+	UpstreamHealthProbeTimeoutSecs  int    `yaml:"upstream_health_probe_timeout_secs"`
+	LogLevel                        string `yaml:"log_level"`
+	AdminKey                        string `yaml:"admin_key"`
 	// Metrics
 	MetricsEnabled          bool   `yaml:"metrics_enabled"`
 	MetricsPath             string `yaml:"metrics_path"`

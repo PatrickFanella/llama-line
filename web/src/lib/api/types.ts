@@ -1,8 +1,6 @@
 // API response types matching internal/server/*.go
 
 export interface BrokerStatus {
-  ok?: boolean
-  in_flight?: boolean
   queue_depth: number
   max_depth: number
   in_flight_client?: string
@@ -22,6 +20,10 @@ export interface UpstreamStatus {
   name: string
   url: string
   healthy?: boolean
+  last_probe_at?: string
+  last_probe_ms?: number
+  last_probe_error?: string
+  consecutive_failures?: number
   models?: string[]
   queue_depth: number
   max_depth: number

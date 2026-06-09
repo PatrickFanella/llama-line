@@ -99,3 +99,20 @@ func TestForwarder_DropsIncomingAuthorizationWithEmptyBearerToken(t *testing.T) 
 		t.Fatalf("Authorization = %q, want empty", gotAuth)
 	}
 }
+
+func TestForwarderHealthCheck_AppliesOutboundBearerAuth(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer upstream-secret" {
+			t.Fatalf("Authorization = %q, want Bearer upstream-secret", got)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	fwd := proxy.New(upstream.URL, 1, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	fwd.SetOutboundAuth(config.UpstreamAuthConfig{Type: "bearer", Token: "upstream-secret"})
+	result := fwd.HealthCheck(context.Background(), "/healthz")
+	if !result.Healthy {
+		t.Fatalf("Healthy = false, error = %q", result.Error)
+	}
+}

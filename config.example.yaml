@@ -19,6 +19,12 @@ heartbeat_interval_secs: 5
 # Maximum seconds for ollama retry backoff when ollama is unavailable (default: 60)
 ollama_retry_max_secs: 60
 
+# Upstream health probes shown in /broker/status and the web UI.
+# Probes are cached in the background; /broker/status never blocks on probing.
+# Default path is /api/version unless an upstream sets health_path.
+upstream_health_probe_interval_secs: 15
+upstream_health_probe_timeout_secs: 2
+
 # Log level: debug | info | warn | error (default: info)
 log_level: info
 
@@ -74,6 +80,7 @@ cache_max_entries: 200
 #       - "phi3*"
 #   - name: ocq-almaz
 #     url: http://almaz:8088
+#     health_path: /healthz  # override when an upstream is not Ollama-compatible
 #     models:
 #       - "openai/gpt-*"
 #       - "github-copilot/*"

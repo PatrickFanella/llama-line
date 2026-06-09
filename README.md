@@ -72,6 +72,7 @@ Configure a per-upstream bearer token and send it to OCQ:
 upstreams:
   - name: ocq-almaz
     url: http://almaz:8088
+    health_path: /healthz
     models:
       - "openai/gpt-*"
       - "github-copilot/*"
@@ -79,6 +80,8 @@ upstreams:
       type: bearer
       token_env: OCQ_GATEWAY_KEY
 ```
+
+Each upstream can set `health_path` to override the default `/api/version` probe path; use this for non-Ollama-compatible gateways such as custom OpenAI-compatible proxies.
 
 OCQ owns OpenCode sessions for this path. Example request:
 
@@ -164,6 +167,8 @@ CLI flags > env vars > config file > defaults
 | `queue_wait_timeout_secs` | int | `LLAMA_LINE_QUEUE_WAIT_TIMEOUT_SECS` | `600` | Max queue wait in seconds |
 | `heartbeat_interval_secs` | int | `LLAMA_LINE_HEARTBEAT_INTERVAL_SECS` | `5` | SSE heartbeat interval in seconds |
 | `ollama_retry_max_secs` | int | `LLAMA_LINE_OLLAMA_RETRY_MAX_SECS` | `60` | Max backoff seconds when upstream is unreachable |
+| `upstream_health_probe_interval_secs` | int | `LLAMA_LINE_UPSTREAM_HEALTH_PROBE_INTERVAL_SECS` | `15` | Seconds between background upstream health probes |
+| `upstream_health_probe_timeout_secs` | int | `LLAMA_LINE_UPSTREAM_HEALTH_PROBE_TIMEOUT_SECS` | `2` | Per-probe timeout in seconds |
 | `log_level` | string | `LLAMA_LINE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
 | `audit_log_path` | string | none | empty | JSONL metadata audit log path for non-streaming inference requests |
 | `audit_log_include_body` | bool | none | `false` | Include full request/response bodies in audit logs; keep disabled unless debugging locally |
@@ -190,6 +195,8 @@ request_timeout_secs: 300
 queue_wait_timeout_secs: 600
 heartbeat_interval_secs: 5
 ollama_retry_max_secs: 60
+upstream_health_probe_interval_secs: 15
+upstream_health_probe_timeout_secs: 2
 log_level: info
 audit_log_path: ""
 audit_log_include_body: false

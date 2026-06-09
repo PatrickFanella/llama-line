@@ -101,8 +101,39 @@ func TestLoad_AppliesDefaults(t *testing.T) {
 	if cfg.OllamaRetryMaxSecs != 60 {
 		t.Errorf("default OllamaRetryMaxSecs = %d, want 60", cfg.OllamaRetryMaxSecs)
 	}
+	if cfg.UpstreamHealthProbeIntervalSecs != 15 {
+		t.Errorf("default UpstreamHealthProbeIntervalSecs = %d, want 15", cfg.UpstreamHealthProbeIntervalSecs)
+	}
+	if cfg.UpstreamHealthProbeTimeoutSecs != 2 {
+		t.Errorf("default UpstreamHealthProbeTimeoutSecs = %d, want 2", cfg.UpstreamHealthProbeTimeoutSecs)
+	}
 	if cfg.LogLevel != "info" {
 		t.Errorf("default LogLevel = %q, want info", cfg.LogLevel)
+	}
+}
+
+func TestLoad_HealthProbeYAML(t *testing.T) {
+	path := writeTemp(t, `listen_addr: ":8080"
+ollama_url: "http://localhost:11434"
+upstream_health_probe_interval_secs: 30
+upstream_health_probe_timeout_secs: 4
+upstreams:
+  - name: ocq
+    url: http://ocq.local:8088
+    health_path: /healthz
+`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.UpstreamHealthProbeIntervalSecs != 30 {
+		t.Errorf("UpstreamHealthProbeIntervalSecs = %d, want 30", cfg.UpstreamHealthProbeIntervalSecs)
+	}
+	if cfg.UpstreamHealthProbeTimeoutSecs != 4 {
+		t.Errorf("UpstreamHealthProbeTimeoutSecs = %d, want 4", cfg.UpstreamHealthProbeTimeoutSecs)
+	}
+	if len(cfg.Upstreams) != 1 || cfg.Upstreams[0].HealthPath != "/healthz" {
+		t.Fatalf("upstream health_path not loaded: %+v", cfg.Upstreams)
 	}
 }
 
@@ -135,6 +166,27 @@ func TestApplyEnv_OverridesYAML(t *testing.T) {
 	}
 	if cfg.MaxQueueDepth != 5 {
 		t.Errorf("MaxQueueDepth = %d, want 5", cfg.MaxQueueDepth)
+	}
+}
+
+func TestApplyEnv_HealthProbeOverridesYAML(t *testing.T) {
+	path := writeTemp(t, `listen_addr: ":8080"
+ollama_url: "http://localhost:11434"
+upstream_health_probe_interval_secs: 30
+upstream_health_probe_timeout_secs: 4
+`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	t.Setenv("LLAMA_LINE_UPSTREAM_HEALTH_PROBE_INTERVAL_SECS", "45")
+	t.Setenv("LLAMA_LINE_UPSTREAM_HEALTH_PROBE_TIMEOUT_SECS", "6")
+	config.ApplyEnv(cfg)
+	if cfg.UpstreamHealthProbeIntervalSecs != 45 {
+		t.Errorf("UpstreamHealthProbeIntervalSecs = %d, want 45", cfg.UpstreamHealthProbeIntervalSecs)
+	}
+	if cfg.UpstreamHealthProbeTimeoutSecs != 6 {
+		t.Errorf("UpstreamHealthProbeTimeoutSecs = %d, want 6", cfg.UpstreamHealthProbeTimeoutSecs)
 	}
 }
 

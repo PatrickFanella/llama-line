@@ -113,6 +113,8 @@ Common config fields:
 | `request_timeout_secs` | Max upstream request duration. |
 | `queue_wait_timeout_secs` | Max queue wait duration. |
 | `heartbeat_interval_secs` | SSE heartbeat interval. |
+| `upstream_health_probe_interval_secs` | Background health probe cadence. |
+| `upstream_health_probe_timeout_secs` | Timeout per upstream health probe. |
 | `metrics_enabled` | Enables Prometheus endpoint. |
 | `database.enabled` | Enables Postgres persistence/search/stats. |
 | `embeddings.enabled` | Enables semantic indexing/search. |
@@ -124,12 +126,27 @@ Minimal config:
 ```yaml
 listen_addr: "0.0.0.0:11434"
 ollama_url: "http://127.0.0.1:11435"
+upstream_health_probe_interval_secs: 15
+upstream_health_probe_timeout_secs: 2
 admin_key: replace-with-admin-secret
 keys:
   - name: my-app
     key: replace-with-client-secret
     priority: 0
 ```
+
+### Upstream health probes
+
+llama-line probes each configured upstream in the background and caches the result for `/broker/status` and the web UI. The default probe path is `/api/version`, which matches Ollama. For non-Ollama-compatible upstreams, configure `health_path` on that upstream:
+
+```yaml
+upstreams:
+  - name: ocq-almaz
+    url: http://almaz:8088
+    health_path: /healthz
+```
+
+Tune probe cadence globally with `upstream_health_probe_interval_secs` and `upstream_health_probe_timeout_secs`.
 
 ---
 
