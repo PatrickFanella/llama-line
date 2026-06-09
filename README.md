@@ -253,6 +253,8 @@ It prompts for app settings, generates a UUID API key, appends it under `keys:`,
 llama-line add-app --config config.yaml --no-reload
 ```
 
+Keys created, updated, or revoked from the admin web UI are applied immediately and persisted to the loaded `config.yaml`.
+
 ### Auditing Tool Failures
 
 Audit logs redact bodies by default and include metadata such as advertised tool names, body sizes, malformed JSON detection, and tool error summaries found in prior tool messages.

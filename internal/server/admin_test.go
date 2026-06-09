@@ -6,9 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"git.subcult.tv/PatrickFanella/llama-line/internal/config"
 	"git.subcult.tv/PatrickFanella/llama-line/internal/proxy"
@@ -44,8 +48,19 @@ func newAdminHarness(t *testing.T, ollamaHandler http.HandlerFunc) adminHarness 
 
 func newAdminHarnessWithUpstreams(t *testing.T, ollamaHandler http.HandlerFunc, upstreams []config.UpstreamConfig) adminHarness {
 	t.Helper()
+	return newAdminHarnessFull(t, ollamaHandler, upstreams, "")
+}
+
+func newAdminHarnessWithConfigPath(t *testing.T, ollamaHandler http.HandlerFunc, configPath string) adminHarness {
+	t.Helper()
+	return newAdminHarnessFull(t, ollamaHandler, nil, configPath)
+}
+
+func newAdminHarnessFull(t *testing.T, ollamaHandler http.HandlerFunc, upstreams []config.UpstreamConfig, configPath string) adminHarness {
+	t.Helper()
 	fakeOllama := httptest.NewServer(ollamaHandler)
 	cfg := &config.Config{
+		ConfigPath:            configPath,
 		ListenAddr:            "127.0.0.1:0",
 		MaxQueueDepth:         5,
 		RequestTimeoutSecs:    30,
@@ -94,6 +109,23 @@ func newAdminHarnessWithUpstreams(t *testing.T, ollamaHandler http.HandlerFunc, 
 		httpSrv.CloseClientConnections()
 		fakeOllama.CloseClientConnections()
 	}}
+}
+
+type configKeyFile struct {
+	Keys []config.APIKey `yaml:"keys"`
+}
+
+func readConfigKeys(t *testing.T, path string) []config.APIKey {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out configKeyFile
+	if err := yaml.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out.Keys
 }
 
 func adminRequest(t *testing.T, method, url string, body io.Reader) *http.Request {
@@ -158,6 +190,86 @@ func TestAdminAuth_WrongKey(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("status = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestAdminCreateKeyPersistsToConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("keys:\n  - name: test\n    key: secret\n    priority: 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newAdminHarnessWithConfigPath(t, func(w http.ResponseWriter, r *http.Request) {}, path)
+
+	req := adminRequest(t, http.MethodPost, h.serverURL+"/admin/keys", strings.NewReader(`{"name":"new-app","priority":9}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := decodeJSON(t, resp.Body)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d, want 201: %v", resp.StatusCode, m)
+	}
+	keyValue, ok := m["key"].(string)
+	if !ok || keyValue == "" {
+		t.Fatalf("response key = %v, want non-empty string", m["key"])
+	}
+
+	keys := readConfigKeys(t, path)
+	if len(keys) != 2 {
+		t.Fatalf("len(keys) = %d, want 2", len(keys))
+	}
+	created := keys[1]
+	if created.Name != "new-app" || created.Key != keyValue || created.Priority != 9 {
+		t.Fatalf("created config key = %+v, response key %q", created, keyValue)
+	}
+}
+
+func TestAdminUpdateKeyPersistsToConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("keys:\n  - name: test\n    key: secret\n    priority: 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newAdminHarnessWithConfigPath(t, func(w http.ResponseWriter, r *http.Request) {}, path)
+
+	req := adminRequest(t, http.MethodPatch, h.serverURL+"/admin/keys/test", strings.NewReader(`{"name":"renamed","priority":4}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	keys := readConfigKeys(t, path)
+	if len(keys) != 1 {
+		t.Fatalf("len(keys) = %d, want 1", len(keys))
+	}
+	if keys[0].Name != "renamed" || keys[0].Key != "secret" || keys[0].Priority != 4 {
+		t.Fatalf("updated config key = %+v", keys[0])
+	}
+}
+
+func TestAdminRevokeKeyRemovesFromConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("keys:\n  - name: test\n    key: secret\n    priority: 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newAdminHarnessWithConfigPath(t, func(w http.ResponseWriter, r *http.Request) {}, path)
+
+	req := adminRequest(t, http.MethodDelete, h.serverURL+"/admin/keys/test", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	keys := readConfigKeys(t, path)
+	if len(keys) != 0 {
+		t.Fatalf("keys = %+v, want empty", keys)
 	}
 }
 

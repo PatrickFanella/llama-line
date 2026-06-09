@@ -236,14 +236,14 @@ Admin capabilities:
 | Area | Endpoints |
 | --- | --- |
 | Queue | list, drain, drop queued request, inspect/cancel in-flight request |
-| Keys | list metadata, create runtime key, revoke key, update name/priority |
+| Keys | list metadata, create key, revoke key, update name/priority |
 | Logs | recent/stream app logs and audit logs |
 | Search | logs, requests, semantic search when persistence/embeddings enabled |
 | Stats | persisted request summary counters and latency stats |
 | Feedback | proxy human feedback to Phoenix |
 
 **[NOTE]**
-Admin-created runtime keys are in-memory unless separately persisted in config. Use `add-app` when the key should survive service restarts.
+Admin-created keys are active immediately and are persisted to the loaded `config.yaml` so they survive service restarts.
 
 ---
 

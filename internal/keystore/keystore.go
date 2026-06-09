@@ -76,6 +76,18 @@ func (s *Store) Lookup(value string) *Key {
 	return s.byValue[value]
 }
 
+// Get returns a copy of the Key for a given name, or nil if not found.
+func (s *Store) Get(name string) *Key {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	k, ok := s.keys[name]
+	if !ok {
+		return nil
+	}
+	copy := *k
+	return &copy
+}
+
 // List returns metadata for all keys, sorted by name.
 func (s *Store) List() []KeyMeta {
 	s.mu.RLock()

@@ -76,6 +76,7 @@ type PhoenixConfig struct {
 
 // Config holds all tuneable broker settings.
 type Config struct {
+	ConfigPath                      string `yaml:"-"`
 	ListenAddr                      string `yaml:"listen_addr"`
 	OllamaURL                       string `yaml:"ollama_url"` // legacy single-upstream field
 	MaxQueueDepth                   int    `yaml:"max_queue_depth"`

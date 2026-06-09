@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"git.subcult.tv/PatrickFanella/llama-line/internal/config"
 	"git.subcult.tv/PatrickFanella/llama-line/internal/keystore"
 	"git.subcult.tv/PatrickFanella/llama-line/internal/queue"
 )
@@ -294,6 +295,11 @@ func (s *Server) HandleAdminCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error(), 0, 0)
 		return
 	}
+	if err := s.persistCreatedKey(k); err != nil {
+		_ = s.keys.Revoke(k.Name)
+		writeError(w, http.StatusInternalServerError, err.Error(), 0, 0)
+		return
+	}
 	s.log.Info("admin created key", "name", k.Name)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -311,6 +317,14 @@ func (s *Server) HandleAdminRevokeKey(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/admin/keys/")
 	if name == "" {
 		writeError(w, http.StatusBadRequest, "missing key name", 0, 0)
+		return
+	}
+	if s.keys.Get(name) == nil {
+		writeError(w, http.StatusNotFound, "key not found", 0, 0)
+		return
+	}
+	if err := s.persistRevokedKey(name); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), 0, 0)
 		return
 	}
 	if err := s.keys.Revoke(name); errors.Is(err, keystore.ErrKeyNotFound) {
@@ -338,6 +352,11 @@ func (s *Server) HandleAdminUpdateKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body", 0, 0)
 		return
 	}
+	old := s.keys.Get(name)
+	if old == nil {
+		writeError(w, http.StatusNotFound, "key not found", 0, 0)
+		return
+	}
 	err := s.keys.Update(name, req.Name, req.Priority)
 	switch {
 	case errors.Is(err, keystore.ErrKeyNotFound):
@@ -347,8 +366,54 @@ func (s *Server) HandleAdminUpdateKey(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeError(w, http.StatusInternalServerError, err.Error(), 0, 0)
 	default:
+		newName := req.Name
+		if newName == "" {
+			newName = name
+		}
+		updated := s.keys.Get(newName)
+		if updated == nil {
+			writeError(w, http.StatusInternalServerError, "updated key not found", 0, 0)
+			return
+		}
+		if err := s.persistUpdatedKey(name, updated); err != nil {
+			_ = s.keys.Update(newName, old.Name, old.Priority)
+			writeError(w, http.StatusInternalServerError, err.Error(), 0, 0)
+			return
+		}
 		s.log.Info("admin updated key", "name", name)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": "updated"})
+	}
+}
+
+func (s *Server) persistCreatedKey(k *keystore.Key) error {
+	if s.cfg.ConfigPath == "" {
+		return nil
+	}
+	return config.UpsertAPIKeyInFile(s.cfg.ConfigPath, apiKeyFromStore(k))
+}
+
+func (s *Server) persistUpdatedKey(oldName string, k *keystore.Key) error {
+	if s.cfg.ConfigPath == "" {
+		return nil
+	}
+	return config.RenameAPIKeyInFile(s.cfg.ConfigPath, oldName, apiKeyFromStore(k))
+}
+
+func (s *Server) persistRevokedKey(name string) error {
+	if s.cfg.ConfigPath == "" {
+		return nil
+	}
+	return config.RemoveAPIKeyFromFile(s.cfg.ConfigPath, name)
+}
+
+func apiKeyFromStore(k *keystore.Key) config.APIKey {
+	return config.APIKey{
+		Name:            k.Name,
+		Key:             k.Value,
+		Priority:        k.Priority,
+		Deduplicate:     k.Deduplicate,
+		CacheTTLSecs:    k.CacheTTLSecs,
+		CacheMaxEntries: k.CacheMaxEntries,
 	}
 }

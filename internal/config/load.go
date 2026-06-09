@@ -26,6 +26,7 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("config: invalid YAML in %q: %w", path, err)
 	}
+	cfg.ConfigPath = path
 
 	applyDefaults(&cfg)
 	if err := resolveUpstreamAuth(&cfg); err != nil {
@@ -110,6 +111,9 @@ func ApplyEnv(cfg *Config) {
 // ApplyCLI overlays CLI flag values onto cfg.
 // Only non-empty flag values override existing values.
 func ApplyCLI(cfg *Config, flags CLIFlags) {
+	if flags.ConfigPath != "" {
+		cfg.ConfigPath = flags.ConfigPath
+	}
 	if flags.LogLevel != "" {
 		cfg.LogLevel = flags.LogLevel
 	}
