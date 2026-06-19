@@ -95,3 +95,27 @@ func TestPipeResponse_BodyStreamed(t *testing.T) {
 		t.Errorf("body = %q, want %q", w.Body.String(), body)
 	}
 }
+
+func TestPipeResponse_EmptyBodyInSSEWrapReturnsError(t *testing.T) {
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader("")),
+	}
+	w := httptest.NewRecorder()
+	if err := proxy.PipeResponse(w, resp, true); err != proxy.ErrEmptyUpstreamBody {
+		t.Fatalf("err = %v, want ErrEmptyUpstreamBody", err)
+	}
+}
+
+func TestPipeResponse_EmptySSEPassThroughReturnsError(t *testing.T) {
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader("")),
+	}
+	w := httptest.NewRecorder()
+	if err := proxy.PipeResponse(w, resp, true); err != proxy.ErrEmptyUpstreamBody {
+		t.Fatalf("err = %v, want ErrEmptyUpstreamBody", err)
+	}
+}

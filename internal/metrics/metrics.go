@@ -15,6 +15,10 @@ type Metrics struct {
 	// status labels: "success", "error", "timeout", "dropped", "queue_full"
 	RequestsTotal *prometheus.CounterVec
 
+	// TerminalConditionTotal counts request terminal response shapes by client.
+	// Labels: client, model, condition.
+	TerminalConditionTotal *prometheus.CounterVec
+
 	// QueueWaitSeconds tracks time from enqueue to dequeue.
 	QueueWaitSeconds *prometheus.HistogramVec
 
@@ -41,6 +45,10 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name: "llama_line_requests_total",
 			Help: "Total requests processed, by client and outcome status.",
 		}, []string{"client", "status"}),
+		TerminalConditionTotal: factory.NewCounterVec(prometheus.CounterOpts{
+			Name: "llama_line_terminal_condition_total",
+			Help: "Total requests completed by client and terminal response condition.",
+		}, []string{"client", "model", "condition"}),
 		QueueWaitSeconds: factory.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "llama_line_queue_wait_seconds",
 			Help:    "Time from enqueue to dequeue, by client.",

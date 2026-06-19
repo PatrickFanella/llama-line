@@ -59,6 +59,8 @@ The stream is structured as:
    - `stream:false`: one `data: <full JSON>\n\n` event
    - `stream:true`: ollama's SSE chunks pass through as-is → `data: [DONE]\n\n`
 
+For non-streaming upstream responses, llama-line emits exactly one final SSE data event containing the full upstream JSON body. If upstream Ollama returns HTTP `>= 400`, an empty body, a read/pipe failure, or a semantic empty no-tool response, llama-line emits a terminal error status instead of logging the request as success. Empty upstream bodies are terminal errors; a stream with only queued/status events and no final model JSON is not a successful completion.
+
 ### Status event
 
 ```text

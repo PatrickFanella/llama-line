@@ -17,6 +17,21 @@ import (
 	"git.subcult.tv/PatrickFanella/llama-line/internal/queue"
 )
 
+const maxUpstreamErrorSnippetBytes = 1024
+
+// UpstreamHTTPError reports non-2xx upstream HTTP responses returned to non-streaming callers.
+type UpstreamHTTPError struct {
+	StatusCode int
+	Snippet    string
+}
+
+func (e UpstreamHTTPError) Error() string {
+	if e.Snippet == "" {
+		return fmt.Sprintf("upstream http %d", e.StatusCode)
+	}
+	return fmt.Sprintf("upstream http %d: %s", e.StatusCode, e.Snippet)
+}
+
 // OllamaUnavailableRecorder is an optional hook called on each ollama retry.
 type OllamaUnavailableRecorder interface {
 	RecordOllamaUnavailable()
@@ -116,6 +131,11 @@ func (f *Forwarder) Forward(ctx context.Context, r *queue.Request) queue.Result 
 
 		resp, err := f.client.Do(req)
 		if err == nil {
+			if resp.StatusCode >= 400 {
+				snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorSnippetBytes))
+				resp.Body.Close()
+				return queue.Result{Err: UpstreamHTTPError{StatusCode: resp.StatusCode, Snippet: strings.TrimSpace(string(snippet))}}
+			}
 			return queue.Result{Resp: resp}
 		}
 

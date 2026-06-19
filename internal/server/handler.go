@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -66,6 +67,14 @@ func isOCQSessionRequest(model, upstreamName string) bool {
 	model = strings.ToLower(model)
 	upstreamName = strings.ToLower(upstreamName)
 	return strings.HasPrefix(model, "opencode") || strings.Contains(upstreamName, "ocq")
+}
+
+type terminalConditionError struct {
+	Condition string
+}
+
+func (e terminalConditionError) Error() string {
+	return e.Condition
 }
 
 func rewriteOCQRequestPath(r *http.Request) *http.Request {
@@ -148,7 +157,7 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 					"path", r.URL.Path,
 					"duration_ms", elapsed.Milliseconds(),
 				)
-				s.writeAuditLog(clientName, "", model, r.URL.Path, bodyBytes, cached, "cache_hit", elapsed, 0, 0, "cache", false)
+				s.writeAuditLog(clientName, "", model, r.URL.Path, bodyBytes, cached, "cache_hit", elapsed, 0, 0, "cache", false, "cache_hit")
 				return
 			}
 		}
@@ -166,15 +175,20 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 			case result := <-waiter.ResponseCh:
 				elapsed := time.Since(start)
 				if result.Err != nil {
+					terminalCondition := terminalConditionFromResultError(result.Err)
 					WriteStatusEvent(w, queue.StatusUpdate{Status: "ollama_unavailable", Message: result.Err.Error()})
 					s.log.Info("request completed",
-						"status", "dedup_error",
+						"status", terminalCondition,
 						"client", clientName,
 						"model", model,
 						"duration_ms", elapsed.Milliseconds(),
 						"err", result.Err,
 					)
-					s.writeAuditLog(clientName, newUUID(), model, r.URL.Path, bodyBytes, nil, "dedup_error", elapsed, 0, 0, "", streaming)
+					if s.met != nil {
+						s.met.RequestsTotal.WithLabelValues(clientName, "error").Inc()
+						s.recordTerminalConditionMetric(clientName, model, terminalCondition)
+					}
+					s.writeAuditLog(clientName, newUUID(), model, r.URL.Path, bodyBytes, nil, terminalCondition, elapsed, 0, 0, "", streaming, terminalCondition)
 					return
 				}
 				if result.Cancel != nil {
@@ -194,14 +208,23 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				defer result.Resp.Body.Close()
-				proxy.PipeResponse(w, result.Resp, true)
+				if pipeErr := proxy.PipeResponse(w, result.Resp, true); pipeErr != nil {
+					terminalCondition := terminalConditionFromPipeError(pipeErr)
+					WriteStatusEvent(w, queue.StatusUpdate{Status: "ollama_unavailable", Message: pipeErr.Error()})
+					if s.met != nil {
+						s.met.RequestsTotal.WithLabelValues(clientName, "error").Inc()
+						s.recordTerminalConditionMetric(clientName, model, terminalCondition)
+					}
+					s.writeAuditLog(clientName, newUUID(), model, r.URL.Path, bodyBytes, nil, terminalCondition, elapsed, 0, 0, "", streaming, terminalCondition)
+					return
+				}
 				s.log.Info("request completed",
 					"status", "dedup_hit",
 					"client", clientName,
 					"model", model,
 					"duration_ms", elapsed.Milliseconds(),
 				)
-				s.writeAuditLog(clientName, newUUID(), model, r.URL.Path, bodyBytes, respBodyBytes, "dedup_hit", elapsed, 0, 0, "", streaming)
+				s.writeAuditLog(clientName, newUUID(), model, r.URL.Path, bodyBytes, respBodyBytes, "dedup_hit", elapsed, 0, 0, "", streaming, "dedup_hit")
 				return
 			}
 		}
@@ -249,6 +272,7 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 		)
 		if s.met != nil {
 			s.met.RequestsTotal.WithLabelValues(clientName, "queue_full").Inc()
+			s.recordTerminalConditionMetric(clientName, model, "queue_full")
 		}
 		if s.alerter != nil {
 			s.alerter.AlertQueueFull(snap.Depth, snap.MaxDepth, s.cfg.AlertQueueFullThreshold)
@@ -322,9 +346,10 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 				queueWait = elapsed
 			}
 			if result.Err != nil {
+				terminalCondition := terminalConditionFromResultError(result.Err)
 				WriteStatusEvent(w, queue.StatusUpdate{RequestID: req.ID, Status: "ollama_unavailable", Message: result.Err.Error()})
 				s.log.Info("request completed",
-					"status", "error",
+					"status", terminalCondition,
 					"client", clientName,
 					"id", req.ID,
 					"model", model,
@@ -335,12 +360,13 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 				)
 				if s.met != nil {
 					s.met.RequestsTotal.WithLabelValues(clientName, "error").Inc()
+					s.recordTerminalConditionMetric(clientName, model, terminalCondition)
 				}
 				if !sessionful && hashOK && clientDeduplicateFromCtx(r.Context()) {
 					s.deduplicator.Publish(reqHash, result, nil)
 				}
-				s.recordHistory(req, "error", elapsed, queueWait, upstream, model)
-				s.writeAuditLog(clientName, req.ID, model, r.URL.Path, bodyBytes, nil, "error", elapsed, queueWait, upstream, entry.cfg.Name, streaming)
+				s.recordHistory(req, terminalCondition, elapsed, queueWait, upstream, model)
+				s.writeAuditLog(clientName, req.ID, model, r.URL.Path, bodyBytes, nil, terminalCondition, elapsed, queueWait, upstream, entry.cfg.Name, streaming, terminalCondition)
 				return
 			}
 
@@ -354,33 +380,78 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 				result.Resp.Body.Close()
 				if readErr == nil {
 					respBodyBytes = injectOCQSession(respBodyBytes, result.Resp.Header.Get("x-ocq-session"))
-					// Restore the body for PipeResponse.
 					result.Resp.Body = io.NopCloser(bytes.NewReader(respBodyBytes))
-
-					// Store in cache.
-					if !sessionful && hashOK {
-						cacheTTL := clientCacheTTLFromCtx(r.Context())
-						cacheMax := clientCacheMaxFromCtx(r.Context())
-						if c := s.clientCache(clientName, cacheTTL, cacheMax); c != nil {
-							c.Set(reqHash, respBodyBytes)
-						}
-					}
 				} else {
 					result.Resp.Body = io.NopCloser(bytes.NewReader(nil))
 				}
 			}
-
-			// Fan out to dedup waiters.
-			if !sessionful && hashOK && clientDeduplicateFromCtx(r.Context()) {
-				s.deduplicator.Publish(reqHash, result, respBodyBytes)
+			terminalCondition := "success"
+			if !streaming {
+				terminalCondition = terminalConditionFromResponse(result.Resp, respBodyBytes)
 			}
-
+			if terminalCondition != "success" {
+				WriteStatusEvent(w, queue.StatusUpdate{RequestID: req.ID, Status: "ollama_unavailable", Message: terminalCondition})
+				s.log.Info("request completed",
+					"status", terminalCondition,
+					"client", clientName,
+					"id", req.ID,
+					"model", model,
+					"duration_ms", elapsed.Milliseconds(),
+					"queue_ms", queueWait.Milliseconds(),
+					"upstream_ms", upstream.Milliseconds(),
+				)
+				if s.met != nil {
+					s.met.RequestsTotal.WithLabelValues(clientName, "error").Inc()
+					s.recordTerminalConditionMetric(clientName, model, terminalCondition)
+				}
+				if !sessionful && hashOK && clientDeduplicateFromCtx(r.Context()) {
+					s.deduplicator.Publish(reqHash, queue.Result{Err: terminalConditionError{Condition: terminalCondition}}, nil)
+				}
+				s.recordHistory(req, terminalCondition, elapsed, queueWait, upstream, model)
+				s.writeAuditLog(clientName, req.ID, model, r.URL.Path, bodyBytes, respBodyBytes, terminalCondition, elapsed, queueWait, upstream, entry.cfg.Name, streaming, terminalCondition)
+				return
+			}
 			if result.Cancel != nil {
 				defer result.Cancel()
 			}
 			copyOCQResponseHeaders(w, result.Resp)
 			defer result.Resp.Body.Close()
-			proxy.PipeResponse(w, result.Resp, true) // SSE headers already committed
+			pipeErr := proxy.PipeResponse(w, result.Resp, true) // SSE headers already committed
+			dedupResult := result
+			if pipeErr != nil {
+				terminalCondition = terminalConditionFromPipeError(pipeErr)
+				dedupResult.Err = terminalConditionError{Condition: terminalCondition}
+			}
+			if !sessionful && hashOK && clientDeduplicateFromCtx(r.Context()) {
+				s.deduplicator.Publish(reqHash, dedupResult, respBodyBytes)
+			}
+			if pipeErr != nil {
+				WriteStatusEvent(w, queue.StatusUpdate{RequestID: req.ID, Status: "ollama_unavailable", Message: pipeErr.Error()})
+				s.log.Info("request completed",
+					"status", terminalCondition,
+					"client", clientName,
+					"id", req.ID,
+					"model", model,
+					"duration_ms", elapsed.Milliseconds(),
+					"queue_ms", queueWait.Milliseconds(),
+					"upstream_ms", upstream.Milliseconds(),
+					"err", pipeErr,
+				)
+				if s.met != nil {
+					s.met.RequestsTotal.WithLabelValues(clientName, "error").Inc()
+					s.recordTerminalConditionMetric(clientName, model, terminalCondition)
+				}
+				s.recordHistory(req, terminalCondition, elapsed, queueWait, upstream, model)
+				s.writeAuditLog(clientName, req.ID, model, r.URL.Path, bodyBytes, nil, terminalCondition, elapsed, queueWait, upstream, entry.cfg.Name, streaming, terminalCondition)
+				return
+			}
+			if !sessionful && hashOK && !streaming {
+				cacheTTL := clientCacheTTLFromCtx(r.Context())
+				cacheMax := clientCacheMaxFromCtx(r.Context())
+				if c := s.clientCache(clientName, cacheTTL, cacheMax); c != nil {
+					c.Set(reqHash, respBodyBytes)
+				}
+			}
 			s.log.Info("request completed",
 				"status", "success",
 				"client", clientName,
@@ -393,8 +464,9 @@ func (s *Server) HandleInference(w http.ResponseWriter, r *http.Request) {
 			)
 			if s.met != nil {
 				s.met.RequestsTotal.WithLabelValues(clientName, "success").Inc()
+				s.recordTerminalConditionMetric(clientName, model, terminalCondition)
 			}
-			s.writeAuditLog(clientName, req.ID, model, r.URL.Path, bodyBytes, respBodyBytes, "success", elapsed, queueWait, upstream, entry.cfg.Name, streaming)
+			s.writeAuditLog(clientName, req.ID, model, r.URL.Path, bodyBytes, respBodyBytes, "success", elapsed, queueWait, upstream, entry.cfg.Name, streaming, terminalCondition)
 			s.recordHistory(req, "success", elapsed, queueWait, upstream, model)
 			return
 		}
@@ -452,10 +524,16 @@ func copyOCQResponseHeaders(w http.ResponseWriter, resp *http.Response) {
 // total is wall-clock from request arrival; queueWait is enqueue→dispatch;
 // upstream is the time spent forwarding to ollama. queueWait and upstream may
 // be zero for short-circuit paths (cache_hit/dedup_hit).
-func (s *Server) writeAuditLog(client, id, model, path string, reqBody, respBody []byte, status string, total, queueWait, upstream time.Duration, upstreamName string, streaming bool) {
+func (s *Server) writeAuditLog(client, id, model, path string, reqBody, respBody []byte, status string, total, queueWait, upstream time.Duration, upstreamName string, streaming bool, terminalCondition string) {
 	// Do not audit streaming responses — the body is piped directly and not buffered.
 	skipAuditLog := respBody == nil && status == "success"
 	attrs := s.auditAttrs(client, id, model, path, reqBody, respBody, status, total, queueWait, upstream)
+	attrs = append(attrs,
+		"terminal_condition", terminalCondition,
+		"response_has_message_content", responseHasMessageContent(respBody),
+		"response_tool_call_count", responseToolCallCount(respBody),
+		"response_done_reason", responseDoneReason(respBody),
+	)
 	if s.tracerResolver != nil && s.tracerResolver.TracerForClient(client) != nil {
 		s.emitPhoenixSpans(client, id, model, path, status, total, queueWait, upstream, upstreamName, reqBody, respBody, attrs)
 	}
@@ -589,6 +667,157 @@ func (s *Server) auditAttrs(client, id, model, path string, reqBody, respBody []
 		)
 	}
 	return attrs
+}
+
+func terminalConditionFromPipeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, proxy.ErrEmptyUpstreamBody) {
+		return "empty_body"
+	}
+	return "upstream_pipe_error"
+}
+
+func terminalConditionFromResultError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var conditionErr terminalConditionError
+	if errors.As(err, &conditionErr) && conditionErr.Condition != "" {
+		return conditionErr.Condition
+	}
+	var upstreamErr proxy.UpstreamHTTPError
+	if errors.As(err, &upstreamErr) {
+		return "upstream_http_error"
+	}
+	return "error"
+}
+
+func terminalConditionFromResponse(resp *http.Response, respBody []byte) string {
+	if resp == nil {
+		return ""
+	}
+	if resp.StatusCode >= 400 {
+		return "upstream_http_error"
+	}
+	if len(respBody) == 0 {
+		return "empty_body"
+	}
+	if responseSemanticEmptyNoTool(respBody) {
+		return "empty_no_tool"
+	}
+	return "success"
+}
+
+func responseSemanticEmptyNoTool(respBody []byte) bool {
+	var resp struct {
+		Message *struct {
+			Content   string `json:"content"`
+			ToolCalls []any  `json:"tool_calls"`
+		} `json:"message"`
+		Choices []struct {
+			Text    string `json:"text"`
+			Message struct {
+				Content   string `json:"content"`
+				ToolCalls []any  `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(respBody, &resp) != nil {
+		return false
+	}
+	if resp.Message != nil {
+		return strings.TrimSpace(resp.Message.Content) == "" && len(resp.Message.ToolCalls) == 0
+	}
+	if len(resp.Choices) > 0 {
+		if strings.TrimSpace(resp.Choices[0].Text) != "" {
+			return false
+		}
+		return strings.TrimSpace(resp.Choices[0].Message.Content) == "" && len(resp.Choices[0].Message.ToolCalls) == 0
+	}
+	return false
+}
+
+func responseHasMessageContent(respBody []byte) bool {
+	var resp struct {
+		Message *struct {
+			Content string `json:"content"`
+		} `json:"message"`
+		Choices []struct {
+			Text    string `json:"text"`
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Response string `json:"response"`
+	}
+	if json.Unmarshal(respBody, &resp) != nil {
+		return false
+	}
+	if resp.Message != nil {
+		return strings.TrimSpace(resp.Message.Content) != ""
+	}
+	if len(resp.Choices) > 0 {
+		if strings.TrimSpace(resp.Choices[0].Text) != "" {
+			return true
+		}
+		return strings.TrimSpace(resp.Choices[0].Message.Content) != ""
+	}
+	return strings.TrimSpace(resp.Response) != ""
+}
+
+func responseToolCallCount(respBody []byte) int {
+	var resp struct {
+		Message *struct {
+			ToolCalls []any `json:"tool_calls"`
+		} `json:"message"`
+		Choices []struct {
+			Message struct {
+				ToolCalls []any `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+		ToolCalls []any `json:"tool_calls"`
+	}
+	if json.Unmarshal(respBody, &resp) != nil {
+		return 0
+	}
+	if resp.Message != nil {
+		return len(resp.Message.ToolCalls)
+	}
+	if len(resp.Choices) > 0 {
+		return len(resp.Choices[0].Message.ToolCalls)
+	}
+	return len(resp.ToolCalls)
+}
+
+func responseDoneReason(respBody []byte) string {
+	var resp struct {
+		DoneReason string `json:"done_reason"`
+		Choices    []struct {
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+		Message *struct {
+			DoneReason string `json:"done_reason"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(respBody, &resp) != nil {
+		return ""
+	}
+	if resp.Message != nil && resp.Message.DoneReason != "" {
+		return resp.Message.DoneReason
+	}
+	if len(resp.Choices) > 0 && resp.Choices[0].FinishReason != "" {
+		return resp.Choices[0].FinishReason
+	}
+	return resp.DoneReason
+}
+
+func (s *Server) recordTerminalConditionMetric(clientName, model, terminalCondition string) {
+	if s.met == nil || terminalCondition == "" || s.met.TerminalConditionTotal == nil || model == "" {
+		return
+	}
+	s.met.TerminalConditionTotal.WithLabelValues(clientName, model, terminalCondition).Inc()
 }
 
 func ollamaTokenCounts(respBody []byte) (promptTokens, completionTokens, totalTokens int) {

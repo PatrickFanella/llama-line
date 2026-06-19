@@ -49,6 +49,8 @@ Client → llama-line (:11434) → ollama (:11435)
 7. Forward to upstream `ollama`.
 8. Pipe the `ollama` response back to the client.
 
+For non-streaming upstream responses, llama-line emits one final SSE `data: <full JSON>` event after any queue/status events. If upstream Ollama returns HTTP `>= 400`, an empty body, malformed piping, or valid JSON with no assistant content and no `tool_calls`, llama-line emits a terminal error status instead of caching, deduplicating, auditing, or recording the request as success. Empty upstream bodies and empty no-tool model responses are terminal failures; a stream with only queued/status events and no final model JSON is not a successful completion.
+
 ### Routing
 
 Inference requests are queued:

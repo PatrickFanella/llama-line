@@ -2,11 +2,14 @@ package proxy
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 )
+
+var ErrEmptyUpstreamBody = errors.New("empty upstream body")
 
 // PipeResponse copies all headers from resp to w, injects X-Ollama-Broker: true,
 // writes the status code (unless headersAlreadySent is true), then streams the body to w.
@@ -41,11 +44,13 @@ func PipeResponse(w http.ResponseWriter, resp *http.Response, headersAlreadySent
 		// (application/x-ndjson) is preserved end-to-end.
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 64*1024), 10*1024*1024)
+		hasData := false
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			if len(line) == 0 {
 				continue
 			}
+			hasData = true
 			if _, werr := fmt.Fprintf(w, "data: %s\n\n", line); werr != nil {
 				return werr
 			}
@@ -55,6 +60,36 @@ func PipeResponse(w http.ResponseWriter, resp *http.Response, headersAlreadySent
 		}
 		if err := scanner.Err(); err != nil {
 			return err
+		}
+		if !hasData {
+			return ErrEmptyUpstreamBody
+		}
+		return nil
+	}
+
+	if headersAlreadySent && upstreamIsSSE {
+		buf := make([]byte, 4096)
+		hasData := false
+		for {
+			n, err := resp.Body.Read(buf)
+			if n > 0 {
+				hasData = true
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					return werr
+				}
+				if canFlush {
+					flusher.Flush()
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if !hasData {
+			return ErrEmptyUpstreamBody
 		}
 		return nil
 	}

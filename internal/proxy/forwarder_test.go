@@ -76,6 +76,28 @@ func TestForward_Success(t *testing.T) {
 	}
 }
 
+func TestForward_UpstreamHTTPErrorReturnsSnippet(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(strings.Repeat("x", 2000)))
+	}))
+	defer srv.Close()
+
+	f := proxy.New(srv.URL, 5, testLogger())
+	r := makeRequest("1", "client", "POST", "/api/generate", strings.NewReader(`{}`))
+
+	result := f.Forward(r.Ctx, r)
+	if result.Err == nil {
+		t.Fatal("expected upstream HTTP error")
+	}
+	if _, ok := result.Err.(proxy.UpstreamHTTPError); !ok {
+		t.Fatalf("err type = %T, want UpstreamHTTPError", result.Err)
+	}
+	if strings.Contains(result.Err.Error(), strings.Repeat("x", 1100)) {
+		t.Fatal("error snippet was not bounded")
+	}
+}
+
 func TestForward_AuthHeaderStripped(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

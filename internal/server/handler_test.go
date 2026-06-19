@@ -496,6 +496,70 @@ func TestAuditLog_FlagsMalformedUpstreamJSON(t *testing.T) {
 	}
 }
 
+func TestAuditLog_FlagsEmptyUpstreamBody(t *testing.T) {
+	harness := newTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+	})
+
+	var audit bytes.Buffer
+	harness.srv.SetAuditLog(slog.New(slog.NewJSONHandler(&audit, nil)))
+
+	req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/chat", strings.NewReader(`{"model":"qwen3:14b","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "ollama_unavailable") {
+		t.Fatalf("response body = %q, want terminal ollama_unavailable event", string(body))
+	}
+
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(audit.Bytes()), &entry); err != nil {
+		t.Fatalf("decode audit log: %v\n%s", err, audit.String())
+	}
+	if got := entry["status"]; got != "empty_body" {
+		t.Fatalf("status = %v, want empty_body", got)
+	}
+	if got := entry["terminal_condition"]; got != "empty_body" {
+		t.Fatalf("terminal_condition = %v, want empty_body", got)
+	}
+}
+
+func TestAuditLog_ResponseShapeForToolCallOnlyOllamaResponse(t *testing.T) {
+	harness := newTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"qwen3:14b","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","function":{"name":"web_fetch","arguments":{"url":"https://example.com"}}}]},"done":true,"done_reason":"stop"}`))
+	})
+
+	var audit bytes.Buffer
+	harness.srv.SetAuditLog(slog.New(slog.NewJSONHandler(&audit, nil)))
+
+	req := authedRequest(t, http.MethodPost, harness.serverURL+"/api/chat", strings.NewReader(`{"model":"qwen3:14b","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(audit.Bytes()), &entry); err != nil {
+		t.Fatalf("decode audit log: %v\n%s", err, audit.String())
+	}
+	if got := entry["response_has_message_content"]; got != false {
+		t.Fatalf("response_has_message_content = %v, want false", got)
+	}
+	if got := entry["response_tool_call_count"]; got != float64(1) {
+		t.Fatalf("response_tool_call_count = %v, want 1", got)
+	}
+	if got := entry["response_done_reason"]; got != "stop" {
+		t.Fatalf("response_done_reason = %v, want stop", got)
+	}
+}
+
 func TestAuditLog_IncludesOllamaTokenCounts(t *testing.T) {
 	harness := newTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
